@@ -19,6 +19,8 @@ pub enum Kind {
     External,
     /// Opens the app's own interactive rebase editor.
     InteractiveRebase,
+    /// Opens the Git FTP dialog: YAGUI does the upload itself (`base` is git-ftp's command).
+    Ftp,
     /// Free command line.
     Free,
 }
@@ -38,6 +40,7 @@ pub enum Cat {
     Maintain,
     Lfs,
     Flow,
+    Ftp,
     Settings,
     Expert,
     Tools,
@@ -57,6 +60,7 @@ pub const CATS: &[(Cat, &str, &str)] = &[
     (Cat::Maintain, "Wartung", "Aufräumen, prüfen, optimieren"),
     (Cat::Lfs, "Git LFS", "Große Dateien"),
     (Cat::Flow, "Git Flow", "Feature/Release/Hotfix-Arbeitsablauf"),
+    (Cat::Ftp, "Git FTP", "Auf FTP- und SFTP-Server hochladen, nur was sich geändert hat"),
     (Cat::Settings, "Einstellungen & Hilfe", "Konfiguration, Hilfe, Version"),
     (Cat::Expert, "Experten (Plumbing)", "Interne Bausteine von Git"),
     (Cat::Tools, "Externe Werkzeuge", "Programme mit eigenem Fenster, freie Eingabe"),
@@ -941,6 +945,14 @@ pub fn all() -> Vec<Cmd> {
     l.push(c("flow_release_finish", Cat::Flow, "Release abschließen", "flow release finish", C, "Führt in main und develop zusammen und erstellt einen Tag.", vec![v("-m", "message", "Tag-Text", "", ""), t("name", "Version", "1.2.0", "")]));
     l.push(c("flow_hotfix_start", Cat::Flow, "Hotfix beginnen", "flow hotfix start", C, "Legt einen Hotfix-Branch von main an.", vec![t("name", "Version", "1.2.1", "")]));
     l.push(c("flow_hotfix_finish", Cat::Flow, "Hotfix abschließen", "flow hotfix finish", C, "Führt den Hotfix in main und develop zusammen.", vec![v("-m", "message", "Tag-Text", "", ""), t("name", "Version", "1.2.1", "")]));
+
+    // ------------------------------------------------------------------ Git FTP
+    // YAGUI does these itself (ftp.rs); `base` is git-ftp's command, for searching.
+    l.push(c("ftp_push", Cat::Ftp, "Änderungen hochladen (FTP)", "ftp push", C, "Lädt die seit dem letzten Upload geänderten Dateien auf den FTP- oder SFTP-Server und löscht dort, was entfernt wurde.", vec![]).kind(Kind::Ftp));
+    l.push(c("ftp_init", Cat::Ftp, "Erster Upload aller Dateien (FTP)", "ftp init", C, "Lädt alle Dateien hoch und trägt den Commit auf dem Server ein (.git-ftp.log).", vec![]).kind(Kind::Ftp));
+    l.push(c("ftp_catchup", Cat::Ftp, "Als hochgeladen markieren (FTP)", "ftp catchup", C, "Trägt den aktuellen Commit auf dem Server ein, ohne Dateien zu übertragen – wenn die Dateien schon dort sind.", vec![]).kind(Kind::Ftp));
+    l.push(c("ftp_show", Cat::Ftp, "Hochgeladenen Commit zeigen (FTP)", "ftp show log", R, "Liest vom Server, welcher Commit zuletzt hochgeladen wurde, und zeigt ihn im Verlauf.", vec![]).kind(Kind::Ftp));
+    l.push(c("ftp_setup", Cat::Ftp, "FTP-Ziele einrichten", "ftp add-scope remove-scope", C, "Server, Zugangsdaten und Ordner für den FTP-Upload festlegen; mehrere Ziele (Scopes) wie test und live.", vec![]).kind(Kind::Ftp));
 
     // ------------------------------------------------------------------ Settings
     l.push(c("config_name", Cat::Settings, "Deinen Namen festlegen", "config", C, "Dieser Name steht in jedem Commit, den du erstellst.",

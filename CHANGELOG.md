@@ -6,6 +6,9 @@ MAJOR.MINOR.PATCH. The release workflow takes the notes for a version from this 
 ## [Unreleased]
 
 ### Added
+- Git FTP (Repository > Git FTP, also under Git Commands and in Quick Launch): uploads to an FTP, FTPS or SFTP server only the files that changed since the last upload, and deletes there what was removed. Before anything is sent, the dialog shows which commit the server has and which files an upload would send and delete; a first upload of all files, "Mark as Uploaded" and a dry run are there too, and the upload runs in Activity, where it can be cancelled
+- Git FTP works like git-ftp and keeps its files and settings: the uploaded commit in .git-ftp.log on the server, the settings as git-ftp.* in the repository's config, with several targets (scopes) such as test and live, .git-ftp-ignore, .git-ftp-include, .git-ftp-config, the pre-ftp-push and post-ftp-push hooks, and submodules. A folder uploaded with git-ftp can be updated from YAGUI and the other way round; git-ftp need not be installed. The files go with curl (on Windows, SFTP uses the curl of Git for Windows)
+- Git FTP sends only what belongs to the commit: uncommitted changes stop it (also in submodules, whatever Git is told to ignore there, and in files marked skip-worktree or assume-unchanged), and when something is checked out or changed while it runs, it stops and the server keeps the commit it had. SFTP logs in only where the server's key can be checked against .ssh/known_hosts, and settings from the repository's .git-ftp-config that decide where the login goes are shown before connecting
 - macOS: "Open in" lists the editors and IDEs installed in Applications (Visual Studio Code, Cursor, Zed, Sublime Text, Xcode, JetBrains IDEs and more)
 - Linux: "Open in" lists the editors whose launcher is on PATH (code, codium, subl, zed, JetBrains Toolbox scripts and more)
 - macOS: ⌘R refreshes (F5 needs the Fn key on most Mac keyboards)

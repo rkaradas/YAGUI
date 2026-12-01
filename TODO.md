@@ -1,5 +1,22 @@
 # To do
 
+## Git FTP
+
+- [ ] **Try it on real servers.** The tests upload with the real curl to a small FTP server that
+  runs inside the tests (no TLS, no SSH). Still to check by hand: FTPES and FTPS (also with a
+  self-signed certificate and "Certificate"), SFTP with a key and with a password (on Windows
+  through Git for Windows' curl), active mode, a server folder given as `~/…` and as an absolute
+  path, and a folder uploaded earlier with git-ftp.
+- [ ] **SFTP on macOS** needs curl from Homebrew; the system's curl can't do SFTP. Falling back to
+  OpenSSH's `sftp` would avoid that.
+
+### Later
+
+- [ ] SFTP: accept a new server's key in the dialog (show its fingerprint, then add it to
+  `.ssh/known_hosts`), instead of connecting once with `ssh`.
+- [ ] Show the uploaded commit of each target as a label in the history.
+- [ ] git-ftp's experimental `download`, `pull` and `snapshot` (they need lftp there).
+
 ## macOS
 
 - [ ] **Try YAGUI on a real Mac.** The release workflow builds the macOS version, runs

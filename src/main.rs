@@ -4,6 +4,7 @@ mod app;
 mod appicon;
 mod catalog;
 mod catalog_en;
+mod ftp;
 mod git;
 mod graph;
 mod i18n;

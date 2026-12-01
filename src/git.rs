@@ -62,13 +62,13 @@ impl Out {
 /// `git` is usually Git for Windows' launcher (Git\cmd\git.exe), which runs the real git as a
 /// child: killing the launcher alone leaves that one running. So the process goes into a job
 /// object, which its children join, and stopping ends the whole job.
-struct ProcessTree {
+pub(crate) struct ProcessTree {
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
 }
 
 impl ProcessTree {
-    fn new(child: &std::process::Child) -> Self {
+    pub(crate) fn new(child: &std::process::Child) -> Self {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
@@ -91,7 +91,14 @@ impl ProcessTree {
         }
     }
 
-    fn kill(&self, child: &mut std::process::Child) {
+    pub(crate) fn kill(&self, child: &mut std::process::Child) {
+        self.end();
+        let _ = child.kill();
+    }
+
+    /// Ends what is left of the tree after its first process ended (Windows; elsewhere the
+    /// processes it started are not tracked).
+    pub(crate) fn end(&self) {
         #[cfg(windows)]
         if !self.job.is_null() {
             // SAFETY: `job` is the job object created in `new`, still open.
@@ -99,7 +106,6 @@ impl ProcessTree {
                 windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1);
             }
         }
-        let _ = child.kill();
     }
 
     /// Like `kill`, for a command the user started: a web browser that the command opened (Git
@@ -158,7 +164,7 @@ fn is_browser(image: &str) -> bool {
 
 /// Waits for a pipe reader thread. A process the command started can keep its pipe open after
 /// the command itself ended; when `stop` says so meanwhile, everything is ended.
-fn join_reader<T: Default>(h: std::thread::JoinHandle<T>, stop: impl Fn() -> bool, end: impl Fn()) -> T {
+pub(crate) fn join_reader<T: Default>(h: std::thread::JoinHandle<T>, stop: impl Fn() -> bool, end: impl Fn()) -> T {
     let mut ended = false;
     while !h.is_finished() {
         if !ended && stop() {
@@ -211,8 +217,20 @@ pub fn run(cwd: &Path, args: &[&str]) -> Out {
 pub fn run_owned(cwd: Option<&Path>, args: &[String], stdin: Option<&str>) -> Out {
     let t0 = Instant::now();
     let out = run_owned_inner(cwd, args, stdin);
-    crate::app::perf::took(&format!("git {}", args.join(" ")), t0);
+    crate::app::perf::took(&format!("git {}", perf_label(args)), t0);
     out
+}
+
+/// The arguments for the timing log, without the value of a password setting
+/// (`git config git-ftp.password …`) or a password written into an address or proxy.
+fn perf_label(args: &[String]) -> String {
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    let mut hide = false;
+    for a in args {
+        out.push(if hide { "••••".to_string() } else { crate::ftp::remote::mask_url(a) });
+        hide = a.to_ascii_lowercase().ends_with(".password");
+    }
+    out.join(" ")
 }
 
 fn run_owned_inner(cwd: Option<&Path>, args: &[String], stdin: Option<&str>) -> Out {
@@ -294,7 +312,7 @@ fn run_owned_inner(cwd: Option<&Path>, args: &[String], stdin: Option<&str>) -> 
 // ---------------------------------------------------------------------------------------------
 // Background jobs
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JobState {
     Running,
     Done(i32),
@@ -453,6 +471,67 @@ pub fn start_job(id: u64, spec: JobSpec, ctx: eframe::egui::Context) -> Job {
     job
 }
 
+/// A job that runs YAGUI's own code (several commands, file transfers) instead of one program.
+/// What it writes shows in the activity log like a program's output; Cancel sets the flag it
+/// gets, which also stops the git commands it runs. It returns the exit code.
+pub fn start_task(id: u64, title: String, display: String, cwd: Option<PathBuf>, ctx: eframe::egui::Context, f: impl FnOnce(&dyn Fn(&str), &AtomicBool) -> i32 + Send + 'static) -> Job {
+    let output = Arc::new(Mutex::new(String::new()));
+    let state = Arc::new(Mutex::new(JobState::Running));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(Mutex::new(None));
+    let job = Job {
+        id,
+        title,
+        display: display.clone(),
+        cwd,
+        output: output.clone(),
+        state: state.clone(),
+        cancel: cancel.clone(),
+        started: Instant::now(),
+        finished: finished.clone(),
+        changes_repo: false,
+        handled: false,
+        expanded: false,
+        automatic: false,
+        blocks_hunks: false,
+    };
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        set_thread_cancel(Some(cancel.clone()));
+        let log = |s: &str| {
+            append_output(&output, &format!("{s}\n"));
+            ctx.request_repaint();
+        };
+        // A mistake in the task must not leave its job "running" for ever.
+        let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&log, &cancel))) {
+            Ok(c) => c,
+            Err(_) => {
+                log(crate::i18n::tr("Internal error: the task stopped.", "Interner Fehler: der Auftrag wurde beendet."));
+                101
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            append_output(&output, &format!("\n{}\n", crate::i18n::tr("[Cancelled]", "[Abgebrochen]")));
+        }
+        crate::app::perf::took(&format!("task (exit {code}): {}", display.lines().next().unwrap_or("")), t0);
+        *state.lock().unwrap() = JobState::Done(code);
+        *finished.lock().unwrap() = Some(Instant::now());
+        ctx.request_repaint();
+    });
+    job
+}
+
+/// Adds to a job's output; very long output loses its beginning.
+fn append_output(out: &Mutex<String>, s: &str) {
+    let mut o = out.lock().unwrap();
+    o.push_str(s);
+    if o.len() > 400_000 {
+        let cut = o.len() - 300_000;
+        let cut = (cut..o.len()).find(|i| o.is_char_boundary(*i)).unwrap_or(cut);
+        o.drain(..cut);
+    }
+}
+
 fn pipe_reader<R: Read + Send + 'static>(mut r: R, out: Arc<Mutex<String>>, ctx: eframe::egui::Context) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -461,14 +540,7 @@ fn pipe_reader<R: Read + Send + 'static>(mut r: R, out: Arc<Mutex<String>>, ctx:
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let s = String::from_utf8_lossy(&buf[..n]).replace('\r', "\n");
-                    let mut o = out.lock().unwrap();
-                    o.push_str(&s);
-                    if o.len() > 400_000 {
-                        let cut = o.len() - 300_000;
-                        let cut = (cut..o.len()).find(|i| o.is_char_boundary(*i)).unwrap_or(cut);
-                        o.drain(..cut);
-                    }
-                    drop(o);
+                    append_output(&out, &s);
                     ctx.request_repaint();
                 }
             }
@@ -1241,6 +1313,59 @@ mod tests {
         let out = h.join().unwrap();
         assert!(!out.ok());
         assert!(t0.elapsed() < std::time::Duration::from_secs(8), "took {:?}", t0.elapsed());
+    }
+
+    /// YAGUI's own work as a job: what it writes is the output, its result the exit code, and
+    /// Cancel reaches it (and the git commands it runs).
+    #[test]
+    fn a_task_writes_to_its_job_and_can_be_cancelled() {
+        let wait = |j: &Job| {
+            let t0 = Instant::now();
+            while j.state() == JobState::Running {
+                assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the task did not end");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let ctx = eframe::egui::Context::default();
+        let j = start_task(1, "t".into(), "shown".into(), None, ctx.clone(), |log, _| {
+            log("first");
+            log("second");
+            3
+        });
+        wait(&j);
+        assert_eq!(j.state(), JobState::Done(3));
+        assert_eq!(j.output(), "first\nsecond\n");
+        assert_eq!(j.display, "shown");
+        assert!(j.finished.lock().unwrap().is_some());
+        let j = start_task(2, "t".into(), String::new(), None, ctx, |log, cancel| {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Git calls of a cancelled task end at once.
+            let ok = run(Path::new("."), &["--version"]).ok();
+            log(if ok { "git ran" } else { "git stopped" });
+            1
+        });
+        j.cancel.store(true, Ordering::Relaxed);
+        wait(&j);
+        assert_eq!(j.state(), JobState::Done(1));
+        assert!(j.output().starts_with("git stopped\n") && j.output().contains(crate::i18n::tr("[Cancelled]", "[Abgebrochen]")), "{}", j.output());
+        // A task that fails badly still ends (and says so) instead of "running" for ever.
+        let j = start_task(3, "t".into(), String::new(), None, eframe::egui::Context::default(), |_, _| panic!("bug"));
+        wait(&j);
+        assert_eq!(j.state(), JobState::Done(101));
+        assert!(j.output().contains(crate::i18n::tr("Internal error", "Interner Fehler")), "{}", j.output());
+    }
+
+    #[test]
+    fn the_timing_log_never_gets_a_password() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(perf_label(&a(&["config", "--local", "git-ftp.live.password", "s3cret"])), "config --local git-ftp.live.password ••••");
+        assert_eq!(perf_label(&a(&["config", "--local", "git-ftp.URL", "ftp://h"])), "config --local git-ftp.URL ftp://h");
+        assert_eq!(perf_label(&a(&["log", "--oneline"])), "log --oneline");
+        // Nor one written into an address or a proxy.
+        assert_eq!(perf_label(&a(&["config", "--local", "git-ftp.url", "ftp://bob:s3cret@h/site"])), "config --local git-ftp.url ftp://bob:••••@h/site");
+        assert_eq!(perf_label(&a(&["config", "--local", "git-ftp.proxy", "http://u:pw@proxy:8080"])), "config --local git-ftp.proxy http://u:••••@proxy:8080");
     }
 
     #[test]

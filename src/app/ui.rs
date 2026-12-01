@@ -222,12 +222,17 @@ fn menu_item(ui: &mut egui::Ui, acts: &mut Vec<Act>, label: &str, act: Act) {
     }
 }
 
+/// The command a catalogue entry runs, for its tooltip; none for what YAGUI does itself.
+pub(super) fn shown_base(cmd: &catalog::Cmd) -> String {
+    if cmd.kind == catalog::Kind::Ftp { String::new() } else { format!("git {}", cmd.base.trim_start_matches('!')) }
+}
+
 /// Opens a catalogue command's dialog from a menu; the label is the command's own title.
 fn menu_cmd(ui: &mut egui::Ui, cmds: &[catalog::Cmd], acts: &mut Vec<Act>, id: &'static str, label: Option<&str>, fills: Vec<(&'static str, String)>) {
     let cmd = &cmds[catalog::find(cmds, id)];
     let text = label.map(|s| s.to_string()).unwrap_or_else(|| format!("{}…", c(cmd.title)));
     let resp = ui.button(text);
-    let resp = tip_with_cmd(resp, c(cmd.summary), &format!("git {}", cmd.base.trim_start_matches('!')));
+    let resp = tip_with_cmd(resp, c(cmd.summary), &shown_base(cmd));
     if resp.clicked() {
         acts.push(Act::Open(id, fills));
         ui.close();
@@ -408,6 +413,12 @@ impl App {
                                 menu_cmd(ui, &self.cmds, acts, id, None, vec![]);
                             }
                         });
+                        ui.menu_button("Git FTP", |ui| {
+                            menu_cmd(ui, &self.cmds, acts, "ftp_push", Some(tr("Upload to Server…", "Auf den Server hochladen…")), vec![]);
+                            menu_cmd(ui, &self.cmds, acts, "ftp_show", Some(tr("Show Uploaded Commit…", "Hochgeladenen Commit zeigen…")), vec![]);
+                            ui.separator();
+                            menu_cmd(ui, &self.cmds, acts, "ftp_setup", Some(tr("Set Up Targets…", "Ziele einrichten…")), vec![]);
+                        });
                         menu_cmd(ui, &self.cmds, acts, "apply", Some(tr("Apply Patch…", "Patch anwenden…")), vec![]);
                         ui.menu_button("Bisect", |ui| {
                             for id in ["bisect_start", "bisect_good", "bisect_bad", "bisect_skip", "bisect_run", "bisect_log", "bisect_reset"] {
@@ -449,7 +460,7 @@ impl App {
                             egui::ScrollArea::vertical().show(ui, |ui| {
                                 for cmd in self.cmds.iter().filter(|x| x.cat == *cat) {
                                     let resp = ui.button(c(cmd.title));
-                                    let resp = tip_with_cmd(resp, c(cmd.summary), &format!("git {}", cmd.base.trim_start_matches('!')));
+                                    let resp = tip_with_cmd(resp, c(cmd.summary), &shown_base(cmd));
                                     if resp.clicked() {
                                         acts.push(Act::Open(cmd.id, vec![]));
                                         ui.close();

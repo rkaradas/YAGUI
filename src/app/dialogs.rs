@@ -846,6 +846,27 @@ impl App {
                 return;
             };
             let cmd = self.cmds[f.cmd].clone();
+            if cmd.kind == Kind::Ftp {
+                // YAGUI uploads by itself: no command line, the Git FTP dialog instead.
+                ui.label(RichText::new(c(cmd.title)).font(FontId::new(18.0, theme::semibold())).color(theme::TEXT_STRONG()));
+                ui.label(RichText::new(c(CATS.iter().find(|x| x.0 == cmd.cat).map(|x| x.1).unwrap_or(""))).size(11.5).color(theme::TEXT_FAINT()));
+                ui.add_space(12.0);
+                ui.add(egui::Label::new(RichText::new(c(cmd.summary)).size(13.0)).wrap());
+                ui.add_space(8.0);
+                // git-ftp's own commands for the same, e.g. "git ftp push".
+                let same = cmd.base.split_whitespace().skip(1).map(|w| format!("git ftp {w}")).collect::<Vec<_>>().join(" / ");
+                ui.add(egui::Label::new(RichText::new(trs(
+                    format!("YAGUI does this itself: Git works out the files, curl transfers them. It keeps git-ftp's files and settings (.git-ftp.log, git-ftp.*, .git-ftp-ignore, .git-ftp-include), so it does what {same} does, without git-ftp installed."),
+                    format!("Das macht YAGUI selbst: Git ermittelt die Dateien, curl überträgt sie. Es nutzt die Dateien und Einstellungen von git-ftp (.git-ftp.log, git-ftp.*, .git-ftp-ignore, .git-ftp-include) und tut damit, was {same} tut, ohne dass git-ftp installiert sein muss."),
+                )).size(12.0).color(theme::TEXT_DIM())).wrap());
+                ui.add_space(12.0);
+                let open = ui.add_enabled(!self.tabs.is_empty(), egui::Button::new(RichText::new(tr("Open Git FTP…", "Git FTP öffnen…")).color(Color32::WHITE)).fill(theme::ACCENT_DARK()).min_size(Vec2::new(120.0, 26.0)));
+                if open.on_disabled_hover_text(tr("Open a repository first.", "Öffne zuerst ein Repository.")).clicked() {
+                    self.open_ftp(cmd.id == "ftp_setup");
+                }
+                self.lib_form = Some(f);
+                return;
+            }
             let args = self.form_args(&f);
             let line = self.display_line(&f);
             let mut act = FormAction::None;

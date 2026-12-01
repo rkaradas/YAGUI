@@ -2,6 +2,7 @@
 //! The window itself is drawn in `app/ui.rs` and `app/dialogs.rs`.
 
 mod auth;
+mod deploy;
 mod dialogs;
 mod diffmodel;
 mod diffview;
@@ -1226,6 +1227,12 @@ pub struct App {
     stale: Option<Vec<(String, bool, String)>>,
     upd: updates::UpdateUi,
     setup: Option<updates::SetupDialog>,
+    /// The Git FTP dialog.
+    ftp: Option<deploy::FtpState>,
+    /// Passwords typed in the Git FTP dialog ("repository\nscope"), kept only while YAGUI runs.
+    ftp_pw: std::collections::HashMap<String, String>,
+    /// The last Git FTP upload per repository (job, target), also after the dialog was closed.
+    ftp_jobs: std::collections::HashMap<PathBuf, (u64, String)>,
     /// Don't write settings any more (after uninstalling).
     no_save: bool,
 }
@@ -1340,6 +1347,9 @@ impl App {
             stale: None,
             upd: updates::UpdateUi::default(),
             setup: None,
+            ftp: None,
+            ftp_pw: Default::default(),
+            ftp_jobs: Default::default(),
             no_save: false,
         };
         crate::updater::cleanup();
@@ -1408,6 +1418,14 @@ impl App {
                 }
             }
             Ok("reposettings") => app.open_repo_settings(),
+            Ok("ftp") => app.open_ftp(false),
+            Ok("ftpfiles") => {
+                app.open_ftp(false);
+                if let Some(f) = app.ftp.as_mut() {
+                    f.expand_files();
+                }
+            }
+            Ok("ftpsetup") => app.open_ftp(true),
             Ok("branch") => app.open_branch_dialog(None, false),
             Ok("shortcuts") => app.show_shortcuts = true,
             Ok("about") => app.show_about = true,
@@ -1610,6 +1628,10 @@ impl App {
 
     fn open_cmd(&mut self, id: &str, fills: Vec<(&'static str, String)>) {
         let idx = catalog::find(&self.cmds, id);
+        if self.cmds[idx].kind == Kind::Ftp {
+            self.open_ftp(id == "ftp_setup");
+            return;
+        }
         if self.cmds[idx].kind == Kind::InteractiveRebase {
             if let Some((_, v)) = fills.iter().find(|(k, _)| *k == "commit") {
                 self.open_rebase(v.clone());
@@ -1722,6 +1744,18 @@ impl App {
         let mut job = git::start_job(id, spec, ctx.clone());
         job.blocks_hunks = blocks;
         self.jobs.push(job);
+        if self.jobs.len() > 300 {
+            self.jobs.remove(0);
+        }
+        id
+    }
+
+    /// Runs YAGUI's own code as a job in the activity log (see `git::start_task`).
+    fn spawn_task(&mut self, title: String, display: String, ctx: &egui::Context, f: impl FnOnce(&dyn Fn(&str), &AtomicBool) -> i32 + Send + 'static) -> u64 {
+        let id = self.next_job;
+        self.next_job += 1;
+        let cwd = self.repo().map(|r| r.path.clone());
+        self.jobs.push(git::start_task(id, title, display, cwd, ctx.clone(), f));
         if self.jobs.len() > 300 {
             self.jobs.remove(0);
         }
@@ -2078,6 +2112,7 @@ impl eframe::App for App {
         self.auth_dialogs(&ctx);
         self.manager_dialogs(&ctx);
         self.extra_dialogs(&ctx);
+        self.ftp_dialog(&ctx);
         self.update_window(&ctx);
         self.setup_window(&ctx);
         self.auto_update_check(&ctx);
@@ -2101,7 +2136,7 @@ impl App {
         }
         // Not before the active tab has loaded (a fast computer draws the 120 frames long before
         // Git is done), but after 10 seconds anyway.
-        let loading = self.tabs.get(self.active).is_some_and(|t| !t.started || t.bg_load.busy() || t.bg_detail.busy() || t.bg_file.busy());
+        let loading = self.tabs.get(self.active).is_some_and(|t| !t.started || t.bg_load.busy() || t.bg_detail.busy() || t.bg_file.busy()) || self.ftp.as_ref().is_some_and(|f| f.checking());
         let secs = ctx.input(|i| i.time);
         if (self.frames >= 120 && !loading || secs > 10.0) && !self.shot_requested {
             self.shot_requested = true;
