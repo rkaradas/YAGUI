@@ -5,6 +5,8 @@ MAJOR.MINOR.PATCH. The release workflow takes the notes for a version from this 
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-01
+
 ### Added
 - Git FTP (Repository > Git FTP, also under Git Commands and in Quick Launch): uploads to an FTP, FTPS or SFTP server only the files that changed since the last upload, and deletes there what was removed. Before anything is sent, the dialog shows which commit the server has and which files an upload would send and delete; a first upload of all files, "Mark as Uploaded" and a dry run are there too, and the upload runs in Activity, where it can be cancelled
 - Git FTP works like git-ftp and keeps its files and settings: the uploaded commit in .git-ftp.log on the server, the settings as git-ftp.* in the repository's config, with several targets (scopes) such as test and live, .git-ftp-ignore, .git-ftp-include, .git-ftp-config, the pre-ftp-push and post-ftp-push hooks, and submodules. A folder uploaded with git-ftp can be updated from YAGUI and the other way round; git-ftp need not be installed. The files go with curl (on Windows, SFTP uses the curl of Git for Windows)
