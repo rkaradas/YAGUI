@@ -9,20 +9,21 @@ MAJOR.MINOR.PATCH. The release workflow takes the notes for a version from this 
 - Git FTP (Repository > Git FTP, also under Git Commands and in Quick Launch): uploads to an FTP, FTPS or SFTP server only the files that changed since the last upload, and deletes there what was removed. Before anything is sent, the dialog shows which commit the server has and which files an upload would send and delete; a first upload of all files, "Mark as Uploaded" and a dry run are there too, and the upload runs in Activity, where it can be cancelled
 - Git FTP works like git-ftp and keeps its files and settings: the uploaded commit in .git-ftp.log on the server, the settings as git-ftp.* in the repository's config, with several targets (scopes) such as test and live, .git-ftp-ignore, .git-ftp-include, .git-ftp-config, the pre-ftp-push and post-ftp-push hooks, and submodules. A folder uploaded with git-ftp can be updated from YAGUI and the other way round; git-ftp need not be installed. The files go with curl (on Windows, SFTP uses the curl of Git for Windows)
 - Git FTP sends only what belongs to the commit: uncommitted changes stop it (also in submodules, whatever Git is told to ignore there, and in files marked skip-worktree or assume-unchanged), and when something is checked out or changed while it runs, it stops and the server keeps the commit it had. SFTP logs in only where the server's key can be checked against .ssh/known_hosts, and settings from the repository's .git-ftp-config that decide where the login goes are shown before connecting
+- Git FTP on Windows: FTPS uses TLS 1.2, because with TLS 1.3 Windows' curl does not always reuse the TLS session of the login on data connections, which servers like vsftpd require, and a certificate file for an own certificate authority is accepted without a place to check for revocation. SFTP goes through the curl of Git for Windows: it needs a server that still offers the diffie-hellman key exchanges (OpenSSH 10 switched them off by default) and has an RSA key, and logs in with a password or an RSA key in PEM format without a passphrase; when something of this is missing, the message says what helps
 - macOS: "Open in" lists the editors and IDEs installed in Applications (Visual Studio Code, Cursor, Zed, Sublime Text, Xcode, JetBrains IDEs and more)
 - Linux: "Open in" lists the editors whose launcher is on PATH (code, codium, subl, zed, JetBrains Toolbox scripts and more)
-- macOS: ⌘R refreshes (F5 needs the Fn key on most Mac keyboards)
+- macOS: Cmd+R refreshes (F5 needs the Fn key on most Mac keyboards)
 
 ### Changed
-- macOS: keyboard shortcuts use the Command key, and menus, tooltips and the Shortcuts window show ⌘, ⇧ and ⌥. Show HEAD is ⇧⌘H (⌘H hides the app); switching tabs stays on ⌃Tab
+- macOS: keyboard shortcuts use the Command key, and menus, tooltips and the Shortcuts window show the Mac symbols for Command, Shift and Option. Show HEAD is Shift+Cmd+H (Cmd+H hides the app); switching tabs stays on Control+Tab
 - History: a line in the branch's colour runs from each commit's dot to its labels and message. Where it crosses other branch lines it passes behind them with a small gap, so it is always clear which branch line a commit belongs to, also when the colours repeat after eight branches
-- Accounts: the credential helpers fit the system (macOS Keychain on macOS), and the dialog shows the helper in effect (also one set for the whole system, like Apple's Keychain helper or Git for Windows' Credential Manager). Choosing a helper now replaces those instead of being asked after them, and "none" really switches helpers off; its description says that YAGUI then cannot sign in over HTTPS, and "Save sign-in" waits for a helper
+- Accounts: the credential helpers fit the system (macOS Keychain on macOS), and the dialog shows the helper in effect (also one set for the whole system, like Apple's Keychain helper or Git for Windows' Credential Manager). Choosing a helper now replaces those instead of being asked after them, and "none" really switches helpers off; its description says that YAGUI then cannot sign in over HTTPS, and "Save sign-in" waits for a helper. Helpers set for single servers, like the GitHub CLI's for github.com, keep working: where replacing the system's helper would switch them off too, Accounts names them and asks first. The change is written in one step, and the dialog then shows the helper really in effect
 
 ### Fixed
 - macOS: Git, Git LFS and Git Flow from Homebrew or MacPorts are found when YAGUI is started from Finder or the Dock
 - macOS: after an update from within the app, YAGUI.app gets the new version in its Info.plist and is signed again (it was left with a broken signature); an app updated by YAGUI 1.1.0 or older is signed again at its first start
 - Ctrl+Shift+T (restore closed tab), Ctrl+Shift+Tab (previous tab), Ctrl+Alt+T (console) and Ctrl+Alt+O (file explorer) did what Ctrl+T, Ctrl+Tab and Ctrl+O do
-- Ctrl+Q closed YAGUI at once, also while typing "@" with Ctrl+Alt+Q on German keyboards; quit with File > Exit (on macOS ⌘Q)
+- Ctrl+Q closed YAGUI at once, also while typing "@" with Ctrl+Alt+Q on German keyboards; quit with File > Exit (on macOS Cmd+Q)
 - The Pull menu entry showed Ctrl+Shift+P, which opens Find a command
 - The commit details below the history shrank to their smallest size whenever another commit was selected, and at every start; they now keep the size you gave them
 - The branch lines in the history were broken between the rows
@@ -31,6 +32,10 @@ MAJOR.MINOR.PATCH. The release workflow takes the notes for a version from this 
 - Ctrl+W and File > Close Tab closed the repository tab hidden behind the Repository Manager instead of the manager
 - While the commands view was shown, Show HEAD (Ctrl+H), clicking a branch, tag or stash in the sidebar or filtering by a branch did nothing visible
 - `yagui --screenshot` waits until the repository has loaded, at most 10 seconds (on a fast computer the picture showed an empty history)
+- Custom commands on Windows: quotes in a command now reach the program as written (they arrived as \", so a quoted path with spaces did not work)
+
+### Security
+- Custom commands: a value filled in for ${ref}, ${branch} or ${file}, such as a branch name from a remote, could run commands of its own in a command that runs in the system shell (one that doesn't start with git). Such a command now runs only when each value it uses consists of letters, digits, spaces and . _ - / + @ = : , ~ (on Windows also \) and no word in it starts like an option; otherwise it does not run and Activity says why. A command that starts with git gets each value as one argument and does not run when Git would read a value as an option or a forced update. The confirmation shows the command with its values filled in, and exactly that runs
 
 ## [1.1.0] - 2026-11-24
 

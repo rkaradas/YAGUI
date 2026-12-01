@@ -2564,7 +2564,7 @@ mod tests {
         let mut heights = vec![];
         for little in [false, true, false] {
             let mut height = 0.0;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let panel = egui::Panel::bottom("details").resizable(true).default_size(340.0).min_size(140.0);
                 let contents = |ui: &mut egui::Ui| {
                     if little {
@@ -2576,6 +2576,8 @@ mod tests {
                 let r = if keep { panel.show_keeping_size(ui, contents) } else { panel.show(ui, contents) };
                 height = r.response.rect.height();
             });
+            // No renderer takes the font texture here; epaint checks that in debug builds.
+            out.textures_delta.clear();
             heights.push(height);
         }
         heights

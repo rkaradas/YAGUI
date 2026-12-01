@@ -78,12 +78,27 @@ certificate checks), YAGUI shows those values and connects only after a click. A
 (`git-ftp.proxy`, else Git's `http.proxy`) is always used as a tunnel, so FTP stays FTP and FTPES
 keeps its TLS. SFTP checks the server's key against `.ssh/known_hosts` in your user folder; add it
 by connecting once with `ssh` (without that file curl would check nothing, so YAGUI doesn't log in).
-On Windows use `ssh -o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 user@host`: Git for Windows'
-curl checks only RSA server keys.
+On SFTP the folder in the address starts at the server's root, unless it starts with `~/`
+(`sftp://example.com/~/public_html`). Folders that become empty stay on the server, as with git-ftp.
 
 The transfer uses curl: on Windows its own (SFTP: the curl of Git for Windows), on macOS
 `/usr/bin/curl` (SFTP needs `brew install curl`), on Linux the system's. git-ftp's experimental
 download, pull and snapshot are not included.
+
+On Windows:
+
+- FTPS and FTPES use TLS 1.2: with TLS 1.3, Windows' curl does not always reuse the login's TLS
+  session on data connections, which servers such as vsftpd require. A certificate file for an own
+  certificate authority is accepted also when the certificate names no place to check for
+  revocation.
+- SFTP goes through the curl of Git for Windows, which knows only the older key exchanges and RSA
+  keys. The server must offer `diffie-hellman-group14-sha256` or `diffie-hellman-group16-sha512`
+  (OpenSSH 10 switched them off by default; `KexAlgorithms +diffie-hellman-group14-sha256` in its
+  `sshd_config` allows them again) and have an RSA key. Note that key with
+  `ssh -o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 -p <port> user@host`. Log in with a password,
+  or with an RSA key in PEM format without a passphrase (convert a copy with
+  `ssh-keygen -p -m PEM -f <copy>`); Ed25519 and ECDSA keys don't work with it. Where a server
+  can't do this, use FTPES.
 
 ## Versions and releases
 

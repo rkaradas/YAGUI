@@ -29,9 +29,10 @@ pub struct Remote {
     pub scheme: Scheme,
     /// Host name, with `:port` if one is given.
     pub host: String,
-    /// The folder, as the server sees it: empty (the folder you land in after logging in) or
-    /// ending in `/`. Relative to that folder, or absolute if it starts with `/`; `~/` is the home
-    /// folder on SFTP.
+    /// The folder, as the server sees it: empty or ending in `/`. On FTP relative to the folder
+    /// you land in after logging in (empty: that folder), or absolute if it starts with `/`. On
+    /// SFTP always from the root (empty: the root), except a folder starting with `~/`, which is
+    /// in the home folder.
     pub path: String,
 }
 
@@ -190,11 +191,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Debug)]
 pub struct Curl {
     pub path: PathBuf,
+    /// The first line of `curl -V`: curl's version, then libcurl's and its libraries'.
+    about: String,
     protocols: Vec<String>,
     features: Vec<String>,
 }
 
+/// A curl as `curl -V` describes it.
+fn from_version_text(path: &Path, text: &str) -> Curl {
+    let list = |label: &str| -> Vec<String> { text.lines().find_map(|l| l.strip_prefix(label)).map(|l| l.split_whitespace().map(String::from).collect()).unwrap_or_default() };
+    Curl { path: path.to_path_buf(), about: text.lines().next().unwrap_or_default().to_string(), protocols: list("Protocols:").into_iter().map(|p| p.to_ascii_lowercase()).collect(), features: list("Features:") }
+}
+
 impl Curl {
+    /// curl's version (major, minor) when it does TLS through Windows' Schannel.
+    pub fn schannel(&self) -> Option<(u32, u32)> {
+        // ("(Schannel)" in parentheses: built in, but another library is used.)
+        let mut words = self.about.split_whitespace();
+        let version = words.nth(1)?;
+        if !words.any(|w| w == "Schannel") {
+            return None;
+        }
+        let mut n = version.split('.').map(|x| x.parse::<u32>().ok());
+        Some((n.next()??, n.next()??))
+    }
+
     pub fn can(&self, s: Scheme) -> bool {
         let has = |p: &str| self.protocols.iter().any(|x| x == p);
         match s {
@@ -220,11 +241,7 @@ fn probe(path: &Path) -> Option<Curl> {
     }
     let mut c = crate::git::base_command(&path.to_string_lossy(), None);
     c.arg("-V").stdin(std::process::Stdio::null());
-    let found = c.output().ok().filter(|o| o.status.success()).map(|o| {
-        let text = String::from_utf8_lossy(&o.stdout).into_owned();
-        let list = |label: &str| -> Vec<String> { text.lines().find_map(|l| l.strip_prefix(label)).map(|l| l.split_whitespace().map(String::from).collect()).unwrap_or_default() };
-        Curl { path: path.to_path_buf(), protocols: list("Protocols:").into_iter().map(|p| p.to_ascii_lowercase()).collect(), features: list("Features:") }
-    });
+    let found = c.output().ok().filter(|o| o.status.success()).map(|o| from_version_text(path, &String::from_utf8_lossy(&o.stdout)));
     cache.lock().unwrap().insert(path.to_path_buf(), found.clone());
     found
 }
@@ -448,9 +465,9 @@ fn ansi_safe(s: &std::ffi::OsStr) -> bool {
     n > 0 && lost == 0
 }
 
-/// A folder as Git for Windows' curl can read it: as it is, or by its short (8.3) name.
+/// A folder or file as Git for Windows' curl can read it: as it is, or by its short (8.3) name.
 #[cfg(windows)]
-fn ansi_folder(p: &Path) -> Option<PathBuf> {
+fn ansi_path(p: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
     if ansi_safe(p.as_os_str()) {
@@ -467,11 +484,31 @@ fn ansi_folder(p: &Path) -> Option<PathBuf> {
     ansi_safe(short.as_os_str()).then_some(short)
 }
 
-/// How to note a server's key with ssh. Git for Windows' curl checks only RSA keys, while ssh
-/// notes another type first: there it is told to note the RSA key.
-fn ssh_command(host: &str, port: Option<&str>, user: &str) -> String {
-    let rsa = if cfg!(windows) { "-o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 " } else { "" };
-    let port = port.map(|p| format!("-p {p} ")).unwrap_or_default();
+/// A file curl gets on its command line (key, certificate). A curl that reads names in the ANSI
+/// code page (`ansi`) gets it in a form it can read; when there is none, nothing is sent, as a
+/// garbled path would fail as something else (a key as a refused login).
+fn curl_path(p: String, ansi: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    if ansi {
+        return ansi_path(Path::new(&p)).map(|s| s.to_string_lossy().into_owned()).ok_or_else(|| {
+            if !Path::new(&p).exists() {
+                return trs(format!("The file {p} was not found."), format!("Die Datei {p} wurde nicht gefunden."));
+            }
+            trs(
+                format!("Git for Windows' curl can't read the file {p}: its path has letters it can't read. Copy the file into a folder with a plain name and give the new path."),
+                format!("Das curl von Git for Windows kann die Datei {p} nicht lesen: Ihr Pfad hat Buchstaben, die es nicht lesen kann. Kopiere die Datei in einen Ordner mit einfachem Namen und gib den neuen Pfad an."),
+            )
+        });
+    }
+    let _ = ansi;
+    Ok(p)
+}
+
+/// How to note a server's key with ssh; with `rsa` its RSA key (Git for Windows' curl checks
+/// only RSA keys, while ssh notes another type first). The port only when it isn't 22.
+fn ssh_command(host: &str, port: Option<&str>, user: &str, rsa: bool) -> String {
+    let rsa = if rsa { "-o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 " } else { "" };
+    let port = port.filter(|p| *p != "22").map(|p| format!("-p {p} ")).unwrap_or_default();
     let at = if user.is_empty() { String::new() } else { format!("{user}@") };
     format!("ssh {rsa}{port}{at}{host}")
 }
@@ -487,7 +524,7 @@ fn ssh_home(remote: &Remote, user: &str, insecure: bool, ansi: bool, get: &dyn F
     }
     let Some(home) = known_hosts_home(get) else {
         let (host, port) = split_port(&remote.host);
-        let cmd = ssh_command(&host, port.as_deref(), user);
+        let cmd = ssh_command(&host, port.as_deref(), user, cfg!(windows));
         return Err(trs(
             format!("The server's SSH key can't be checked: this computer has no list of known server keys (.ssh/known_hosts in your user folder), and without one the login would go to whatever server answers. Connect once with \"{cmd}\" and accept the key after comparing its fingerprint with the one your host gives; or switch off the check in the settings."),
             format!("Der SSH-Schlüssel des Servers lässt sich nicht prüfen: Auf diesem Computer gibt es keine Liste bekannter Serverschlüssel (.ssh/known_hosts im Benutzerordner), und ohne sie ginge die Anmeldung an jeden Server, der antwortet. Verbinde dich einmal mit „{cmd}“ und nimm den Schlüssel an, nachdem du seinen Fingerabdruck mit dem deines Anbieters verglichen hast; oder schalte die Prüfung in den Einstellungen aus."),
@@ -495,7 +532,7 @@ fn ssh_home(remote: &Remote, user: &str, insecure: bool, ansi: bool, get: &dyn F
     };
     #[cfg(windows)]
     if ansi {
-        return ansi_folder(&home).map(Some).ok_or_else(|| {
+        return ansi_path(&home).map(Some).ok_or_else(|| {
             trs(
                 format!("Git for Windows' curl can't read the list of known server keys in {}: the folder's name has letters it can't read. Put a copy of .ssh\\known_hosts into a folder with a plain name and set the environment variable CURL_HOME to that folder.", home.display()),
                 format!("Das curl von Git for Windows kann die Liste bekannter Serverschlüssel in {} nicht lesen: Der Name des Ordners hat Buchstaben, die es nicht lesen kann. Lege eine Kopie von .ssh\\known_hosts in einen Ordner mit einfachem Namen und setze die Umgebungsvariable CURL_HOME auf diesen Ordner.", home.display()),
@@ -528,17 +565,40 @@ pub struct Conn {
     curl: Curl,
     /// Options for the kind of server (TLS, keys, passive mode).
     proto: Vec<String>,
+    /// SFTP: logs in with a key file (a refused login may come from it).
+    key: bool,
     /// SFTP: the folder with the `.ssh/known_hosts` that curl checks the server's key against.
     curl_home: Option<PathBuf>,
     /// The file that holds the uploaded commit.
     pub log_file: String,
 }
 
-/// curl's exit code as a sentence.
-fn curl_error(code: i32, stderr: &str, scheme: Scheme) -> super::ConnErr {
+/// Whether curl's text for an SSH session that could not be set up names the key exchange:
+/// libssh2 reports every method or server key type the two sides don't share as "Unable to
+/// exchange encryption keys".
+fn key_exchange_failed(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    ["exchange encryption keys", "key exchange", "kex", "host key", "hostkey"].iter().any(|w| s.contains(w))
+}
+
+/// curl's exit code as a sentence. The server and `user` go into advice about ssh; `key`: SFTP
+/// logs in with a key file.
+fn curl_error(code: i32, stderr: &str, remote: &Remote, user: &str, key: bool, password: bool) -> super::ConnErr {
     use super::ConnErr::{Login, Other};
+    let scheme = remote.scheme;
     let detail = if stderr.is_empty() { String::new() } else { format!(" ({stderr})") };
+    let (host, port) = split_port(&remote.host);
     match code {
+        // curl tries the password after a key it can't use or the server doesn't take, so either
+        // may be what failed.
+        67 if scheme == Scheme::Sftp && key && password => Login(trs(
+            format!("The server refused the login: the password may be wrong, or the server doesn't accept the SSH key or this curl can't use it.{}{detail}", if cfg!(windows) { " Git for Windows' curl uses only RSA keys in PEM format; Ed25519 and ECDSA keys don't work with it." } else { "" }),
+            format!("Der Server hat die Anmeldung abgelehnt: Das Passwort kann falsch sein, oder der Server nimmt den SSH-Schlüssel nicht an oder dieses curl kann ihn nicht verwenden.{}{detail}", if cfg!(windows) { " Das curl von Git for Windows verwendet nur RSA-Schlüssel im PEM-Format; Ed25519- und ECDSA-Schlüssel gehen damit nicht." } else { "" }),
+        )),
+        67 if scheme == Scheme::Sftp && key => Login(trs(
+            format!("The server refused the login. It may be the SSH key: the server doesn't accept it, or this curl can't use it.{} You can still log in with a password.{detail}", if cfg!(windows) { " Git for Windows' curl uses only RSA keys in PEM format; Ed25519 and ECDSA keys don't work with it. Convert a copy of an RSA key with ssh-keygen -p -m PEM -f <copy> (new passphrase empty) and give the copy as the SSH key." } else { "" }),
+            format!("Der Server hat die Anmeldung abgelehnt. Das kann am SSH-Schlüssel liegen: Der Server nimmt ihn nicht an, oder dieses curl kann ihn nicht verwenden.{} Mit einem Passwort kannst du dich weiterhin anmelden.{detail}", if cfg!(windows) { " Das curl von Git for Windows verwendet nur RSA-Schlüssel im PEM-Format; Ed25519- und ECDSA-Schlüssel gehen damit nicht. Wandle eine Kopie eines RSA-Schlüssels mit ssh-keygen -p -m PEM -f <Kopie> um (neue Passphrase leer) und gib die Kopie als SSH-Schlüssel an." } else { "" }),
+        )),
         67 => Login(tr("The server refused the user name or password.", "Der Server hat Benutzername oder Passwort abgelehnt.").into()),
         6 => Other(trs(format!("The server name was not found.{detail}"), format!("Der Servername wurde nicht gefunden.{detail}"))),
         5 => Other(trs(format!("The proxy's name was not found.{detail}"), format!("Der Name des Proxys wurde nicht gefunden.{detail}"))),
@@ -547,14 +607,36 @@ fn curl_error(code: i32, stderr: &str, scheme: Scheme) -> super::ConnErr {
         56 => Other(trs(format!("The connection broke off, or the proxy refused it.{detail}"), format!("Die Verbindung ist abgebrochen, oder der Proxy hat sie abgelehnt.{detail}"))),
         35 | 58 | 59 | 77 | 80 | 83 | 90 | 91 => Other(trs(format!("The secure connection failed.{detail}"), format!("Die sichere Verbindung ist gescheitert.{detail}"))),
         // (curl before 7.62 reports an unknown SSH key as 51.)
-        51 | 60 if scheme == Scheme::Sftp => Other(trs(
-            format!("The server's SSH key is not known on this computer (~/.ssh/known_hosts). Connect once with ssh to accept it{}, or switch off the check.{detail}", if cfg!(windows) { " (with -o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256: Git for Windows' curl checks only RSA keys)" } else { "" }),
-            format!("Der SSH-Schlüssel des Servers ist auf diesem Computer nicht bekannt (~/.ssh/known_hosts). Verbinde dich einmal mit ssh, um ihn anzunehmen{}, oder schalte die Prüfung aus.{detail}", if cfg!(windows) { " (mit -o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256: das curl von Git for Windows prüft nur RSA-Schlüssel)" } else { "" }),
-        )),
+        51 | 60 if scheme == Scheme::Sftp => {
+            let cmd = ssh_command(&host, port.as_deref(), user, cfg!(windows));
+            Other(trs(
+                format!("The server's SSH key is not known on this computer (~/.ssh/known_hosts). Connect once with \"{cmd}\" to accept it{}, or switch off the check.{detail}", if cfg!(windows) { " (Git for Windows' curl checks only RSA keys)" } else { "" }),
+                format!("Der SSH-Schlüssel des Servers ist auf diesem Computer nicht bekannt (~/.ssh/known_hosts). Verbinde dich einmal mit „{cmd}“, um ihn anzunehmen{}, oder schalte die Prüfung aus.{detail}", if cfg!(windows) { " (das curl von Git for Windows prüft nur RSA-Schlüssel)" } else { "" }),
+            ))
+        }
         // libssh2 without the key type known_hosts names first (Git for Windows' checks only RSA).
-        79 if scheme == Scheme::Sftp && stderr.contains("method") => Other(trs(
-            format!("This curl can't check the type of key .ssh/known_hosts names for the server (Git for Windows' curl checks only RSA keys). Remove the server's lines (ssh-keygen -R <server>) and connect once with ssh -o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 to note its RSA key; or switch off the check.{detail}"),
-            format!("Dieses curl kann die Art von Schlüssel nicht prüfen, die .ssh/known_hosts für den Server nennt (das curl von Git for Windows prüft nur RSA-Schlüssel). Entferne die Zeilen des Servers (ssh-keygen -R <Server>) und verbinde dich einmal mit ssh -o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256, um seinen RSA-Schlüssel einzutragen; oder schalte die Prüfung aus.{detail}"),
+        79 if scheme == Scheme::Sftp && stderr.contains("method") => {
+            let cmd = ssh_command(&host, port.as_deref(), user, true);
+            // (known_hosts notes a server on another port than 22 as "[host]:port".)
+            let remove = match port.filter(|p| p != "22") {
+                Some(p) => format!("ssh-keygen -R \"[{host}]:{p}\""),
+                None => format!("ssh-keygen -R {host}"),
+            };
+            Other(trs(
+                format!("This curl can't check the type of key .ssh/known_hosts names for the server (Git for Windows' curl checks only RSA keys). Remove the server's lines ({remove}) and connect once with \"{cmd}\" to note its RSA key; or switch off the check.{}{detail}", if cfg!(windows) { " A server without an RSA key can't be reached with Git for Windows' curl: use FTPES (ftpes://) there." } else { "" }),
+                format!("Dieses curl kann die Art von Schlüssel nicht prüfen, die .ssh/known_hosts für den Server nennt (das curl von Git for Windows prüft nur RSA-Schlüssel). Entferne die Zeilen des Servers ({remove}) und verbinde dich einmal mit „{cmd}“, um seinen RSA-Schlüssel einzutragen; oder schalte die Prüfung aus.{}{detail}", if cfg!(windows) { " Einen Server ohne RSA-Schlüssel erreicht das curl von Git for Windows nicht: Nimm dort FTPES (ftpes://)." } else { "" }),
+            ))
+        }
+        // The server offers no key exchange method, server key type or cipher this curl knows.
+        2 if scheme == Scheme::Sftp && key_exchange_failed(stderr) => Other(trs(
+            format!("The server and this curl have no key exchange method, type of server key or cipher in common{}. The server can allow the diffie-hellman methods again, which OpenSSH 10 switched off by default, e.g. with \"KexAlgorithms +diffie-hellman-group14-sha256\" in its sshd_config; or use FTPES (ftpes://) instead.{detail}", if cfg!(windows) { " (Git for Windows' curl offers only diffie-hellman-group14/16/18 and diffie-hellman-group-exchange, with RSA server keys)" } else { "" }),
+            format!("Der Server und dieses curl haben kein Verfahren für den Schlüsselaustausch, keine Art von Serverschlüssel oder keine Verschlüsselung gemeinsam{}. Der Server kann die diffie-hellman-Verfahren wieder erlauben, die OpenSSH 10 standardmäßig abgeschaltet hat, z. B. mit „KexAlgorithms +diffie-hellman-group14-sha256“ in seiner sshd_config; oder nimm stattdessen FTPES (ftpes://).{detail}", if cfg!(windows) { " (das curl von Git for Windows bietet nur diffie-hellman-group14/16/18 und diffie-hellman-group-exchange an, mit RSA-Serverschlüsseln)" } else { "" }),
+        )),
+        // A server that wants the login's TLS session reused on every data connection refuses
+        // others (vsftpd's require_ssl_reuse).
+        18 if stderr.contains("522") => Other(trs(
+            format!("The server refused a data connection because it did not reuse the TLS session of the login. Some files may be on the server already; it keeps the commit it had, so the next upload sends them again.{detail}"),
+            format!("Der Server hat eine Datenverbindung abgelehnt, weil sie die TLS-Sitzung der Anmeldung nicht wiederverwendet hat. Einige Dateien können schon auf dem Server sein; er behält den Commit, den er hatte, und der nächste Upload sendet sie noch einmal.{detail}"),
         )),
         51 | 60 => Other(trs(format!("The server's certificate could not be verified. Give a certificate file, or switch off the check.{detail}"), format!("Das Zertifikat des Servers konnte nicht geprüft werden. Gib eine Zertifikatsdatei an oder schalte die Prüfung aus.{detail}"))),
         64 => Other(trs(format!("The server doesn't offer TLS (ftpes://). Use ftp:// if you really want to send the password unencrypted.{detail}"), format!("Der Server bietet kein TLS an (ftpes://). Nimm ftp://, wenn das Passwort wirklich unverschlüsselt übertragen werden soll.{detail}"))),
@@ -630,23 +712,38 @@ pub struct ConnSettings<'a> {
     pub log_file: &'a str,
 }
 
-/// curl's options for the kind of server: TLS, certificate, keys, active or passive.
-fn proto_args(sch: Scheme, s: &ConnSettings) -> Vec<String> {
+/// curl's options for the kind of server: TLS, certificate, keys, active or passive. `ansi`: a
+/// curl that reads names in the ANSI code page, which gets the files in a form it can read.
+fn proto_args(sch: Scheme, s: &ConnSettings, ansi: bool, schannel: Option<(u32, u32)>) -> Result<Vec<String>, String> {
     let mut a: Vec<String> = vec![];
     if sch == Scheme::Ftpes {
         // TLS or nothing: never fall back to sending the password in the clear.
         a.push("--ssl-reqd".into());
     }
     if matches!(sch, Scheme::Ftps | Scheme::Ftpes) && !s.cacert.trim().is_empty() {
-        a.extend(["--cacert".into(), expand_home(s.cacert.trim())]);
+        a.extend(["--cacert".into(), curl_path(expand_home(s.cacert.trim()), ansi)?]);
+    }
+    if let Some(v) = schannel.filter(|_| matches!(sch, Scheme::Ftps | Scheme::Ftpes)) {
+        // With a certificate file (an own CA) Schannel also wants to know whether it was
+        // revoked, and refuses a certificate that names no place to ask (test and in-house
+        // certificates don't): it is asked where the certificate names one.
+        if !s.cacert.trim().is_empty() && v >= (7, 70) {
+            a.push("--ssl-revoke-best-effort".into());
+        }
+        // With TLS 1.3 Schannel does not always reuse the login's TLS session for a data
+        // connection, and servers that require that (vsftpd does by default) refuse those
+        // transfers (522); with TLS 1.2 it does every time.
+        if v >= (7, 54) {
+            a.extend(["--tls-max".into(), "1.2".into()]);
+        }
     }
     if sch == Scheme::Sftp && !s.key.trim().is_empty() {
         let key = expand_home(s.key.trim());
         // Without a public key file given, the one next to the private key (as git-ftp does).
         let public = if s.pubkey.trim().is_empty() { format!("{key}.pub") } else { expand_home(s.pubkey.trim()) };
-        a.extend(["--key".into(), key]);
+        a.extend(["--key".into(), curl_path(key, ansi)?]);
         if Path::new(&public).is_file() {
-            a.extend(["--pubkey".into(), public]);
+            a.extend(["--pubkey".into(), curl_path(public, ansi)?]);
         }
     }
     if s.insecure {
@@ -664,16 +761,18 @@ fn proto_args(sch: Scheme, s: &ConnSettings) -> Vec<String> {
     // and errors reported as success. A tunnel keeps the real protocol; without a proxy this
     // does nothing.
     a.push("--proxytunnel".into());
-    a
+    Ok(a)
 }
 
 impl Conn {
     pub fn new(remote: Remote, s: &ConnSettings) -> Result<Conn, super::ConnErr> {
         let curl = find_curl(remote.scheme).map_err(super::ConnErr::Other)?;
-        let curl_home = ssh_home(&remote, s.user, s.insecure, !curl.unicode_names(), &|k| std::env::var_os(k)).map_err(super::ConnErr::Other)?;
-        let proto = proto_args(remote.scheme, s);
+        let ansi = !curl.unicode_names();
+        let curl_home = ssh_home(&remote, s.user, s.insecure, ansi, &|k| std::env::var_os(k)).map_err(super::ConnErr::Other)?;
+        let proto = proto_args(remote.scheme, s, ansi, curl.schannel()).map_err(super::ConnErr::Other)?;
+        let key = remote.scheme == Scheme::Sftp && !s.key.trim().is_empty();
         let log_file = if s.log_file.trim().is_empty() { super::LOG_FILE.to_string() } else { s.log_file.trim().to_string() };
-        Ok(Conn { remote, user: s.user.to_string(), password: s.password.to_string(), proxy: s.proxy.trim().to_string(), curl, proto, curl_home, log_file })
+        Ok(Conn { remote, user: s.user.to_string(), password: s.password.to_string(), proxy: s.proxy.trim().to_string(), curl, proto, key, curl_home, log_file })
     }
 
     /// The same login for another folder (a submodule's), with its own log file.
@@ -731,7 +830,7 @@ impl Conn {
         match p.code {
             0 => Ok(Some(p.out)),
             c if no_such_file(c, self.remote.scheme) => Ok(None),
-            c => Err(curl_error(c, &p.err, self.remote.scheme)),
+            c => Err(curl_error(c, &p.err, &self.remote, &self.user, self.key, !self.password.is_empty())),
         }
     }
 
@@ -783,7 +882,7 @@ impl Conn {
             }
         })?;
         if p.code != 0 {
-            return Err(curl_error(p.code, &p.err, self.remote.scheme).text().to_string());
+            return Err(curl_error(p.code, &p.err, &self.remote, &self.user, self.key, !self.password.is_empty()).text().to_string());
         }
         Ok(())
     }
@@ -803,7 +902,7 @@ impl Conn {
         log(&trs(format!("> {shown}   (login and {} delete command(s) on standard input)", names.len()), format!("> {shown}   (Anmeldung und {} Löschbefehl(e) über die Standardeingabe)", names.len())));
         let p = exec(cmd, self.config(&body), cancel, |_| {})?;
         if p.code != 0 {
-            return Err(curl_error(p.code, &p.err, self.remote.scheme).text().to_string());
+            return Err(curl_error(p.code, &p.err, &self.remote, &self.user, self.key, !self.password.is_empty()).text().to_string());
         }
         Ok(())
     }
@@ -949,7 +1048,7 @@ mod tests {
     #[test]
     fn options_for_each_kind_of_server() {
         let base = ConnSettings { user: "u", password: "p", key: "", pubkey: "", cacert: "", insecure: false, active: false, disable_epsv: false, proxy: "", log_file: "" };
-        let args = |sch: Scheme, s: &ConnSettings| proto_args(sch, s);
+        let args = |sch: Scheme, s: &ConnSettings| proto_args(sch, s, false, None).unwrap();
         // Always a tunnel through a proxy, so FTP stays FTP.
         assert_eq!(args(Scheme::Ftp, &base), vec!["--proxytunnel"]);
         assert_eq!(args(Scheme::Ftpes, &base), vec!["--ssl-reqd", "--proxytunnel"]);
@@ -968,6 +1067,55 @@ mod tests {
         // A key in the home folder.
         let home = if cfg!(windows) { std::env::var("USERPROFILE").unwrap() } else { std::env::var("HOME").unwrap() };
         assert_eq!(args(Scheme::Sftp, &ConnSettings { key: "~/.ssh/k", ..base })[1], Path::new(&home).join(".ssh/k").to_string_lossy());
+    }
+
+    /// `curl -V` names curl's version and, after libcurl/<version>, the TLS library it uses; one
+    /// in parentheses is only built in.
+    #[test]
+    fn curl_names_its_version_and_tls_library() {
+        let c = |first: &str| from_version_text(Path::new("curl"), &format!("{first}\nRelease-Date: 2026-01-01\nProtocols: dict file ftp ftps\nFeatures: SSL Unicode\n"));
+        assert_eq!(c("curl 8.22.0 (Windows) libcurl/8.22.0 Schannel zlib/1.3.2 WinIDN WinLDAP").schannel(), Some((8, 22)));
+        assert_eq!(c("curl 8.7.1 (x86_64-w64-mingw32) libcurl/8.7.1 Schannel zlib/1.3.1 brotli/1.1.0 libssh2/1.11.0").schannel(), Some((8, 7)));
+        assert_eq!(c("curl 8.11.0 (x86_64-w64-mingw32) libcurl/8.11.0 OpenSSL/3.4.0 (Schannel) zlib/1.3.1").schannel(), None);
+        assert_eq!(c("curl 7.81.0 (x86_64-pc-linux-gnu) libcurl/7.81.0 OpenSSL/3.0.2 zlib/1.2.11").schannel(), None);
+        assert_eq!(c("curl 8.7.1 (x86_64-apple-darwin23.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12").schannel(), None);
+        let w = c("curl 8.22.0 (Windows) libcurl/8.22.0 Schannel");
+        assert!(w.can(Scheme::Ftps) && !w.can(Scheme::Sftp) && w.unicode_names());
+    }
+
+    /// With Windows' Schannel, FTPS stays on TLS 1.2: with TLS 1.3 a data connection sometimes
+    /// does not reuse the login's TLS session, and servers that require that (vsftpd does by
+    /// default) refuse those transfers. A certificate file (an own CA) is accepted without a
+    /// place to check for revocation, which test and in-house certificates don't name.
+    #[test]
+    fn ftps_through_schannel_stays_on_tls_1_2() {
+        let base = ConnSettings { user: "u", password: "p", key: "", pubkey: "", cacert: "", insecure: false, active: false, disable_epsv: false, proxy: "", log_file: "" };
+        let ca = ConnSettings { cacert: "/etc/ca.pem", ..base };
+        let args = |sch: Scheme, s: &ConnSettings, v: Option<(u32, u32)>| proto_args(sch, s, false, v).unwrap();
+        assert_eq!(args(Scheme::Ftpes, &base, Some((8, 22))), vec!["--ssl-reqd", "--tls-max", "1.2", "--proxytunnel"]);
+        assert_eq!(args(Scheme::Ftps, &ca, Some((8, 7))), vec!["--cacert", "/etc/ca.pem", "--ssl-revoke-best-effort", "--tls-max", "1.2", "--proxytunnel"]);
+        assert_eq!(args(Scheme::Ftps, &ConnSettings { insecure: true, ..base }, Some((8, 22))), vec!["--tls-max", "1.2", "--insecure", "--proxytunnel"]);
+        // A curl too old for an option doesn't get it (--tls-max came with 7.54,
+        // --ssl-revoke-best-effort with 7.70).
+        assert_eq!(args(Scheme::Ftps, &ca, Some((7, 55))), vec!["--cacert", "/etc/ca.pem", "--tls-max", "1.2", "--proxytunnel"]);
+        assert_eq!(args(Scheme::Ftps, &ca, Some((7, 50))), vec!["--cacert", "/etc/ca.pem", "--proxytunnel"]);
+        // Other TLS libraries, plain FTP and SFTP stay as they are.
+        assert_eq!(args(Scheme::Ftps, &ca, None), vec!["--cacert", "/etc/ca.pem", "--proxytunnel"]);
+        assert_eq!(args(Scheme::Ftp, &base, Some((8, 22))), vec!["--proxytunnel"]);
+        assert_eq!(args(Scheme::Sftp, &base, Some((8, 22))), vec!["--proxytunnel"]);
+    }
+
+    /// A server that wants the login's TLS session reused on data connections (vsftpd's default)
+    /// refuses others with 522: said in words, with what it means for the upload.
+    #[test]
+    fn a_data_connection_refused_for_its_tls_session_is_explained() {
+        let r = Remote { scheme: Scheme::Ftpes, host: "h".into(), path: "".into() };
+        let err = "curl: (18) server did not report OK, got 522";
+        let t = curl_error(18, err, &r, "u", false, false).text().to_string();
+        assert!(t.contains("TLS") && (t.contains("again") || t.contains("noch einmal")) && t.ends_with(&format!("({err})")), "{t}");
+        // Another broken transfer keeps the plain message.
+        let t = curl_error(18, "curl: (18) transfer closed with 3 bytes remaining to read", &r, "u", false, false).text().to_string();
+        assert!(!t.contains("TLS"), "{t}");
     }
 
     #[test]
@@ -1046,8 +1194,78 @@ mod tests {
         std::fs::create_dir_all(odd.0.join(".ssh").join("known_hosts")).unwrap();
         assert_eq!(known_hosts_home(&|k: &str| (k == "HOME").then(|| odd.0.clone().into_os_string())), None);
         // curl's message for a key type it can't check says what to do.
-        let m = curl_error(79, "curl: (79) libssh2: The requested method(s) are not currently supported", Scheme::Sftp);
+        let m = curl_error(79, "curl: (79) libssh2: The requested method(s) are not currently supported", &r, "deploy", false, false);
         assert!(m.text().contains("RSA"), "{}", m.text());
+    }
+
+    /// The advice to note the server's RSA key with ssh names the port unless it is 22: on
+    /// another one ssh would ask another server, and .ssh/known_hosts notes it as "[host]:port".
+    #[test]
+    fn the_advice_about_the_servers_key_names_its_port() {
+        let r = Remote { scheme: Scheme::Sftp, host: "h.example:2222".into(), path: "www/".into() };
+        let method = "curl: (79) libssh2: The requested method(s) are not currently supported";
+        let t = curl_error(79, method, &r, "deploy", false, false).text().to_string();
+        assert!(t.contains("ssh-keygen -R \"[h.example]:2222\""), "{t}");
+        assert!(t.contains("ssh -o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 -p 2222 deploy@h.example"), "{t}");
+        let t = curl_error(60, "curl: (60) SSL peer certificate or SSH remote key was not OK", &r, "deploy", false, false).text().to_string();
+        assert!(t.contains("-p 2222 deploy@h.example"), "{t}");
+        if cfg!(windows) {
+            assert!(t.contains("ssh -o HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256 -p 2222 deploy@h.example"), "{t}");
+        }
+        // Port 22 is the one ssh takes anyway.
+        for host in ["h.example", "h.example:22"] {
+            let t = curl_error(79, method, &Remote { host: host.into(), ..r.clone() }, "deploy", false, false).text().to_string();
+            assert!(t.contains("ssh-keygen -R h.example)") && t.contains("rsa-sha2-256 deploy@h.example"), "{t}");
+        }
+    }
+
+    /// Git for Windows' curl offers only finite-field Diffie-Hellman and RSA server keys, which
+    /// servers with OpenSSH 10 no longer allow by default: that is said, with what helps.
+    #[test]
+    fn a_key_exchange_the_server_doesnt_offer_is_explained() {
+        let r = Remote { scheme: Scheme::Sftp, host: "h".into(), path: "".into() };
+        let err = "curl: (2) Failure establishing ssh session: -5, Unable to exchange encryption keys";
+        let m = curl_error(2, err, &r, "deploy", false, false);
+        assert!(matches!(m, crate::ftp::ConnErr::Other(_)), "{m:?}");
+        let t = m.text();
+        assert!(t.contains("KexAlgorithms +diffie-hellman-group14-sha256") && t.contains("ftpes://"), "{t}");
+        // curl's own text stays.
+        assert!(t.ends_with(&format!("({err})")), "{t}");
+        if cfg!(windows) {
+            assert!(t.contains("diffie-hellman-group14/16/18") && t.contains("diffie-hellman-group-exchange") && t.contains("RSA"), "{t}");
+        }
+        // Another failure to set up the session, and FTP, keep the plain message.
+        let banner = curl_error(2, "curl: (2) Failure establishing ssh session: -43, Failed getting banner", &r, "deploy", false, false);
+        let ftp = curl_error(2, err, &Remote { scheme: Scheme::Ftp, ..r.clone() }, "deploy", false, false);
+        for m in [banner, ftp] {
+            assert!(!m.text().contains("KexAlgorithms") && m.text().contains("(curl: (2)"), "{}", m.text());
+        }
+    }
+
+    /// SFTP with a key: a refused login may come from the key (Git for Windows' curl uses only
+    /// RSA keys in PEM format); it stays a login error, so a password can still be given.
+    #[test]
+    fn a_refused_login_with_a_key_points_to_the_key() {
+        use crate::ftp::ConnErr::Login;
+        let r = Remote { scheme: Scheme::Sftp, host: "h".into(), path: "".into() };
+        let err = "curl: (67) Authentication failure";
+        let m = curl_error(67, err, &r, "deploy", true, false);
+        let Login(t) = &m else { panic!("{m:?}") };
+        assert!(t.contains("SSH") && t.contains(err), "{t}");
+        if cfg!(windows) {
+            assert!(t.contains("PEM") && t.contains("Ed25519") && t.contains("ECDSA") && t.contains("ssh-keygen -p -m PEM -f"), "{t}");
+        }
+        // Without a key, and on FTP, it is about the user name and password.
+        let plain = curl_error(67, err, &r, "deploy", false, false);
+        let ftp = curl_error(67, "curl: (67) Access denied: 530", &Remote { scheme: Scheme::Ftpes, ..r.clone() }, "deploy", true, false);
+        for m in [plain, ftp] {
+            assert!(matches!(&m, Login(t) if !t.contains("SSH") && !t.contains("PEM")), "{m:?}");
+        }
+        // With a password given as well, either may be what the server refused.
+        let m = curl_error(67, err, &r, "deploy", true, true);
+        let Login(t) = &m else { panic!("{m:?}") };
+        assert!((t.contains("password") || t.contains("Passwort")) && t.contains("SSH"), "{t}");
+        assert!(!t.contains("still log in with a password") && !t.contains("weiterhin anmelden"), "{t}");
     }
 
     /// Git for Windows' curl reads folder names in the ANSI code page: a user folder with other
@@ -1073,6 +1291,47 @@ mod tests {
             Err(e) => assert!(e.contains("CURL_HOME"), "{e}"),
         }
         assert!(ansi_safe(base.0.as_os_str()));
+    }
+
+    /// The same for the key, its public half and the certificate, which curl gets as arguments:
+    /// by their short names, or not at all.
+    #[cfg(windows)]
+    #[test]
+    fn curl_gets_key_and_certificate_paths_in_a_form_it_can_read() {
+        let base = TempDir::new("ansi").unwrap();
+        let odd = base.0.join("\u{141}ukasz \u{41e}\u{43b}\u{44c}\u{433}\u{430}");
+        std::fs::create_dir_all(&odd).unwrap();
+        for (name, text) in [("id_rsa", "private"), ("id_rsa.pub", "ssh-rsa AAAA"), ("ca.pem", "certificate")] {
+            std::fs::write(odd.join(name), text).unwrap();
+        }
+        let key = odd.join("id_rsa").to_string_lossy().into_owned();
+        let ca = odd.join("ca.pem").to_string_lossy().into_owned();
+        let s = ConnSettings { user: "u", password: "", key: &key, pubkey: "", cacert: &ca, insecure: false, active: false, disable_epsv: false, proxy: "", log_file: "" };
+        // A curl that reads Unicode names takes the paths as they are.
+        assert_eq!(proto_args(Scheme::Sftp, &s, false, None).unwrap(), vec!["--key".to_string(), key.clone(), "--pubkey".into(), format!("{key}.pub"), "--proxytunnel".into()]);
+        assert_eq!(proto_args(Scheme::Ftpes, &s, false, None).unwrap(), vec!["--ssl-reqd".to_string(), "--cacert".into(), ca.clone(), "--proxytunnel".into()]);
+        // Git's: names it can read for the same files, or a refusal that says why.
+        for (sch, files) in [(Scheme::Sftp, vec![("--key", "private"), ("--pubkey", "ssh-rsa AAAA")]), (Scheme::Ftpes, vec![("--cacert", "certificate")])] {
+            match proto_args(sch, &s, true, None) {
+                Ok(a) => {
+                    for (opt, text) in files {
+                        let p = &a[a.iter().position(|x| x == opt).unwrap() + 1];
+                        assert!(ansi_safe(std::ffi::OsStr::new(p)), "{p}");
+                        assert_eq!(std::fs::read_to_string(p).unwrap(), text);
+                    }
+                }
+                Err(e) => assert!(e.contains("Git for Windows"), "{e}"),
+            }
+        }
+        // A file that isn't there has no short name either: refused, not handed on garbled.
+        if !ansi_safe(odd.as_os_str()) {
+            let missing = odd.join("id_missing").to_string_lossy().into_owned();
+            let e = proto_args(Scheme::Sftp, &ConnSettings { key: &missing, ..s }, true, None).unwrap_err();
+            assert!(e.contains(&missing) && (e.contains("not found") || e.contains("nicht gefunden")), "{e}");
+        }
+        // A plain path stays as it is.
+        let plain = base.0.join("id_plain").to_string_lossy().into_owned();
+        assert_eq!(proto_args(Scheme::Sftp, &ConnSettings { key: &plain, ..s }, true, None).unwrap()[1], plain);
     }
 
     #[test]

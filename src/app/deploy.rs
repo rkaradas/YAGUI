@@ -691,15 +691,15 @@ impl App {
         }
     }
 
-    /// Runs `git config` calls one after the other as one job; a key that isn't there is no
-    /// error when removing it.
-    fn config_task(&mut self, title: &str, calls: Vec<Vec<String>>, repo: &Path, ctx: &egui::Context) -> u64 {
+    /// Runs `git config` calls in `dir` one after the other as one job, up to the first that
+    /// fails; a key that isn't there is no error when removing it.
+    pub(super) fn config_task(&mut self, title: &str, calls: Vec<Vec<String>>, dir: &Path, ctx: &egui::Context) -> u64 {
         let shown: Vec<String> = calls.iter().map(|a| shown_config(a)).collect();
-        let repo = repo.to_path_buf();
+        let dir = dir.to_path_buf();
         self.spawn_task(title.to_string(), shown.join("\n"), ctx, move |log, _| {
             for (a, s) in calls.iter().zip(&shown) {
                 log(&format!("> {s}"));
-                let o = crate::git::run_owned(Some(&repo), a, None);
+                let o = crate::git::run_owned(Some(&dir), a, None);
                 let missing = o.code == 5 && a.iter().any(|x| x == "--unset-all");
                 if !o.ok() && !missing {
                     log(o.stderr.trim());
@@ -1024,7 +1024,7 @@ fn settings_form(ui: &mut egui::Ui, e: &mut Edit, settings: &Settings, scopes: &
                 ui.label(scope_label(&e.t.scope));
             }
             ui.end_row();
-            label(ui, tr("Address", "Adresse"), tr("ftp:// (unencrypted), ftpes:// (FTP with TLS), ftps:// (implicit TLS) or sftp:// (SSH), then the server and the folder", "ftp:// (unverschlüsselt), ftpes:// (FTP mit TLS), ftps:// (implizites TLS) oder sftp:// (SSH), dann Server und Ordner"));
+            label(ui, tr("Address", "Adresse"), tr("ftp:// (unencrypted), ftpes:// (FTP with TLS), ftps:// (implicit TLS) or sftp:// (SSH), then the server and the folder. On SFTP a folder without ~/ starts at the server's root (/); a folder in your home folder: sftp://example.com/~/public_html", "ftp:// (unverschlüsselt), ftpes:// (FTP mit TLS), ftps:// (implizites TLS) oder sftp:// (SSH), dann Server und Ordner. Bei SFTP zählt ein Ordner ohne ~/ ab der Wurzel (/) des Servers; ein Ordner in deinem Home-Ordner: sftp://example.com/~/public_html"));
             text(ui, &mut e.t.url, "url", "ftpes://example.com/public_html", false);
             ui.end_row();
             label(ui, tr("User", "Benutzer"), "");
@@ -1054,8 +1054,9 @@ fn settings_form(ui: &mut egui::Ui, e: &mut Edit, settings: &Settings, scopes: &
                 label(ui, tr("Folder on the server", "Ordner auf dem Server"), tr("Goes in front of the address's folder (git-ftp's remote-root)", "Kommt vor den Ordner der Adresse (remote-root bei git-ftp)"));
                 text(ui, &mut e.t.remote_root, "remote-root", "htdocs", false);
                 ui.end_row();
-                label(ui, tr("SSH key (SFTP)", "SSH-Schlüssel (SFTP)"), tr("Private key file; the .pub file next to it is used too", "Privater Schlüssel; die .pub-Datei daneben wird mitbenutzt"));
-                file_field(ui, &mut e.t.key, "~/.ssh/id_ed25519", field_w, src("key"));
+                label(ui, tr("SSH key (SFTP)", "SSH-Schlüssel (SFTP)"), if cfg!(windows) { tr("Private key file; the .pub file next to it is used too. Git for Windows' curl, which does SFTP here, uses only RSA keys in PEM format without a passphrase", "Privater Schlüssel; die .pub-Datei daneben wird mitbenutzt. Das curl von Git for Windows, das hier SFTP macht, verwendet nur RSA-Schlüssel im PEM-Format ohne Passphrase") } else { tr("Private key file; the .pub file next to it is used too", "Privater Schlüssel; die .pub-Datei daneben wird mitbenutzt") });
+                // (On Windows, SFTP goes through Git for Windows' curl, which uses only RSA keys.)
+                file_field(ui, &mut e.t.key, if cfg!(windows) { "~/.ssh/id_rsa" } else { "~/.ssh/id_ed25519" }, field_w, src("key"));
                 ui.end_row();
                 label(ui, tr("Certificate (FTPS)", "Zertifikat (FTPS)"), tr("To check a server with its own (self-signed) certificate", "Um einen Server mit eigenem (selbst signiertem) Zertifikat zu prüfen"));
                 file_field(ui, &mut e.t.cacert, "ca.pem", field_w, src("cacert"));

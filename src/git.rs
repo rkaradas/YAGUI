@@ -385,6 +385,17 @@ pub fn start_job(id: u64, spec: JobSpec, ctx: eframe::egui::Context) -> Job {
         git_command(spec.cwd.as_deref(), &spec.args)
     } else {
         let mut c = base_command(&spec.program, spec.cwd.as_deref());
+        // cmd.exe reads its command line by rules of its own (a quote only turns quoting on and
+        // off, the \" of C programs means nothing to it): a cmd job's arguments go in unchanged.
+        #[cfg(windows)]
+        if spec.program == "cmd" {
+            for a in &spec.args {
+                c.raw_arg(a);
+            }
+        } else {
+            c.args(&spec.args);
+        }
+        #[cfg(not(windows))]
         c.args(&spec.args);
         c
     };

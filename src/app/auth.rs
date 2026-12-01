@@ -392,6 +392,10 @@ pub struct CredState {
     user: String,
     token: String,
     job: Option<u64>,
+    /// The job writing a new credential helper; the setting is read again when it has ended.
+    helper_job: Option<u64>,
+    /// A helper choice that waits for confirmation: index into `HELPERS`, and how it is written.
+    confirm: Option<(usize, HelperPlan)>,
 }
 
 /// Credential helpers offered in Accounts: value of credential.helper, name, help (en, de).
@@ -464,29 +468,145 @@ fn helper_index(helper: &str) -> Option<usize> {
     HELPERS.iter().position(|h| !h.0.is_empty() && helper.contains(h.0))
 }
 
+/// The `git config` call that lists the credential settings for `helper_plan`, each with its
+/// scope and file, in the order Git reads them: all of them, or only the global file's.
+fn credential_settings_args(global: bool) -> Vec<String> {
+    let mut a = vec!["config"];
+    if global {
+        a.push("--global");
+    }
+    a.extend(["--show-scope", "--show-origin", "-z", "--get-regexp", r"^credential\."]);
+    a.into_iter().map(String::from).collect()
+}
+
+/// One credential setting as `credential_settings_args` lists it.
+struct CredSetting {
+    scope: String,
+    file: String,
+    /// The servers it is for ("https://github.com"); empty when it is for all of them.
+    url: String,
+    /// The setting's name ("helper").
+    name: String,
+    value: String,
+}
+
+/// The settings in what that call prints ("scope NUL file NUL key LF value NUL" each).
+fn parse_settings(out: &str) -> Vec<CredSetting> {
+    let mut parts = out.split('\0');
+    let mut list = Vec::new();
+    while let (Some(scope), Some(file), Some(item)) = (parts.next(), parts.next(), parts.next()) {
+        // (A setting written without "=" has no value.)
+        let (key, value) = item.split_once('\n').unwrap_or((item, ""));
+        let Some(rest) = key.strip_prefix("credential.") else { continue };
+        let (url, name) = rest.rsplit_once('.').unwrap_or(("", rest));
+        list.push(CredSetting { scope: scope.into(), file: file.into(), url: url.into(), name: name.into(), value: value.into() });
+    }
+    list
+}
+
+/// What choosing a credential helper in Accounts writes to the global Git settings.
+#[derive(Debug)]
+struct HelperPlan {
+    /// `git config` calls, run one after the other.
+    calls: Vec<Vec<String>>,
+    /// Helpers set for single servers that the change switches off: (servers, helper).
+    cancelled: Vec<(String, String)>,
+}
+
+/// How choosing `chosen` ("" for none) is written to the global Git settings, decided from the
+/// credential settings Git reads (`all`) and those of the global file (`global`), both as
+/// `credential_settings_args` lists them.
+///
+/// Git asks the helpers in the order it reads them, and an empty value drops the ones read
+/// before it, also those set for single servers (`gh auth setup-git` sets one for github.com). A
+/// helper set before the global file (system-wide by Git for Windows, Homebrew or MacPorts, or in
+/// Apple's own gitconfig) can only be replaced with such an empty value, so it is written only
+/// when one of those differs from the choice. Otherwise the choice replaces the global file's
+/// helpers, or they are removed when the one set before is the choice (it would be asked twice).
+/// Git writes the value in place of the global file's last credential.helper, else after the last
+/// setting of a [credential] section, else in a new section at the end of the file: the helpers
+/// for single servers read before that place are switched off, and the plan names them.
+fn helper_plan(all: &str, global: &str, chosen: &str) -> HelperPlan {
+    let all = parse_settings(all);
+    let own = parse_settings(global);
+    let for_all = |s: &CredSetting| s.url.is_empty() && s.name == "helper";
+    let file = own.first().map(|s| s.file.as_str()).unwrap_or_default();
+    let in_file = |s: &CredSetting| s.scope == "global" && s.file == file;
+    // That place in `all`, which has the global file's settings in the same order.
+    let nth = |n: usize| all.iter().enumerate().filter(|(_, s)| in_file(s)).nth(n).map(|(i, _)| i);
+    let at = match own.iter().rposition(for_all) {
+        Some(i) => nth(i),
+        None => own.iter().rposition(|s| s.url.is_empty()).and_then(nth).map(|i| i + 1),
+    };
+    // What Git reads before it and keeps (the global file's credential.helper are replaced).
+    let before: Vec<&CredSetting> = all[..at.unwrap_or(all.len())].iter().filter(|s| matches!(s.scope.as_str(), "unknown" | "system" | "global") && !(in_file(s) && for_all(s))).collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for s in before.iter().filter(|s| for_all(s)) {
+        if s.value.is_empty() {
+            kept.clear();
+        } else {
+            kept.push(&s.value);
+        }
+    }
+    let config = |a: &[&str]| -> Vec<String> { ["config", "--global"].iter().chain(a).map(|s| s.to_string()).collect() };
+    if kept.is_empty() || kept == [chosen] {
+        let call = if chosen.is_empty() || !kept.is_empty() { config(&["--unset-all", "credential.helper"]) } else { config(&["--replace-all", "credential.helper", chosen]) };
+        return HelperPlan { calls: vec![call], cancelled: Vec::new() };
+    }
+    let mut cancelled: Vec<(String, String)> = Vec::new();
+    for s in before.iter().filter(|s| s.name == "helper") {
+        if s.url.is_empty() {
+            if s.value.is_empty() {
+                cancelled.clear();
+            }
+        } else if s.value.is_empty() {
+            cancelled.retain(|(url, _)| *url != s.url);
+        } else {
+            cancelled.push((s.url.clone(), s.value.clone()));
+        }
+    }
+    let mut calls = vec![config(&["--replace-all", "credential.helper", ""])];
+    if !chosen.is_empty() {
+        calls.push(config(&["--add", "credential.helper", chosen]));
+    }
+    HelperPlan { calls, cancelled }
+}
+
+/// The credential settings (see `credential_settings_args`), read outside any repository; empty
+/// when there are none or Git cannot list them (before 2.26 it has no --show-scope).
+fn credential_settings(global: bool) -> String {
+    let o = crate::git::run_owned(Some(&std::env::temp_dir()), &credential_settings_args(global), None);
+    if o.ok() { o.stdout } else { String::new() }
+}
+
+/// The helpers in effect, as the dialog shows them, and which entry of `HELPERS` the last is.
+fn read_helper() -> (String, Option<usize>) {
+    let (code, out) = run_capture("git", &["config", "--show-scope", "--get-all", "credential.helper"]);
+    let helpers = match code {
+        // 1: no helper set anywhere.
+        0 | 1 => Some(effective_helpers(&out)),
+        // Git before 2.26 has no --show-scope: read the values without it, outside any
+        // repository so a repository's own setting does not count.
+        129 => {
+            let mut c = std::process::Command::new("git");
+            c.args(["config", "--get-all", "credential.helper"]).current_dir(std::env::temp_dir()).stdin(std::process::Stdio::null());
+            #[cfg(windows)]
+            c.creation_flags(0x0800_0000);
+            let o = c.output().ok().filter(|o| matches!(o.status.code(), Some(0 | 1)));
+            o.map(|o| effective_helpers(&String::from_utf8_lossy(&o.stdout).lines().map(|l| format!("unknown\t{l}\n")).collect::<String>()))
+        }
+        _ => None,
+    };
+    match helpers {
+        Some(h) => (h.join(", "), helper_index(h.last().map(String::as_str).unwrap_or(""))),
+        None => (tr("unknown", "unbekannt").to_string(), None),
+    }
+}
+
 impl CredState {
     pub fn new() -> Self {
-        let (code, out) = run_capture("git", &["config", "--show-scope", "--get-all", "credential.helper"]);
-        let helpers = match code {
-            // 1: no helper set anywhere.
-            0 | 1 => Some(effective_helpers(&out)),
-            // Git before 2.26 has no --show-scope: read the values without it, outside any
-            // repository so a repository's own setting does not count.
-            129 => {
-                let mut c = std::process::Command::new("git");
-                c.args(["config", "--get-all", "credential.helper"]).current_dir(std::env::temp_dir()).stdin(std::process::Stdio::null());
-                #[cfg(windows)]
-                c.creation_flags(0x0800_0000);
-                let o = c.output().ok().filter(|o| matches!(o.status.code(), Some(0 | 1)));
-                o.map(|o| effective_helpers(&String::from_utf8_lossy(&o.stdout).lines().map(|l| format!("unknown\t{l}\n")).collect::<String>()))
-            }
-            _ => None,
-        };
-        let (helper, helper_sel) = match helpers {
-            Some(h) => (h.join(", "), helper_index(h.last().map(String::as_str).unwrap_or(""))),
-            None => (tr("unknown", "unbekannt").to_string(), None),
-        };
-        CredState { helper, helper_sel, sel: None, host: "github.com".into(), user: String::new(), token: String::new(), job: None }
+        let (helper, helper_sel) = read_helper();
+        CredState { helper, helper_sel, sel: None, host: "github.com".into(), user: String::new(), token: String::new(), job: None, helper_job: None, confirm: None }
     }
 }
 
@@ -897,9 +1017,15 @@ impl App {
 
     fn creds_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut st) = self.creds.take() else { return };
+        // A new helper was written (or not): show the one in effect now.
+        if st.helper_job.is_some_and(|id| !self.jobs.iter().any(|j| j.id == id && j.state() == JobState::Running)) {
+            (st.helper, st.helper_sel) = read_helper();
+            st.helper_job = None;
+        }
         let mut open = true;
         let mut close = false;
         let mut act: Option<(String, Vec<String>, String, Option<String>)> = None;
+        let mut write: Option<(usize, HelperPlan)> = None;
         let mut add_account: Option<Account> = None;
         let mut remove_account: Option<usize> = None;
         egui::Window::new(RichText::new(tr("Accounts", "Konten")).font(FontId::new(14.0, theme::semibold())))
@@ -1042,29 +1168,22 @@ impl App {
                         Some(i) => HELPERS[i].1.to_string(),
                         None => st.helper.clone(),
                     };
-                    egui::ComboBox::from_id_salt("helper").width(200.0).selected_text(shown).show_ui(ui, |ui| {
-                        for (i, h) in HELPERS.iter().enumerate() {
-                            ui.selectable_value(&mut st.helper_sel, Some(i), h.1).on_hover_text(helper_help(h));
-                        }
+                    // (One change at a time: the next waits until this one is written.)
+                    ui.add_enabled_ui(st.helper_job.is_none(), |ui| {
+                        egui::ComboBox::from_id_salt("helper").width(200.0).selected_text(shown).show_ui(ui, |ui| {
+                            for (i, h) in HELPERS.iter().enumerate() {
+                                ui.selectable_value(&mut st.helper_sel, Some(i), h.1).on_hover_text(helper_help(h));
+                            }
+                        });
                     });
                     if let Some(i) = st.helper_sel.filter(|_| before != st.helper_sel) {
-                        // An empty value first: it clears the helpers set system-wide (Git for
-                        // Windows, Apple's, Homebrew's and MacPorts' Git set one there), which Git
-                        // would otherwise ask first. Then the chosen one, as Git Credential Manager
-                        // and the GitHub CLI do it themselves.
-                        let h = HELPERS[i].0;
-                        let reset = "git config --global --replace-all credential.helper \"\"";
-                        let reset_args: Vec<String> = vec!["config".into(), "--global".into(), "--replace-all".into(), "credential.helper".into(), String::new()];
-                        let turn_off = (tr("Turn off credential helper", "Credential-Helper ausschalten").to_string(), reset_args, reset.to_string(), None);
-                        if h.is_empty() {
-                            act = Some(turn_off);
-                            st.helper.clear();
-                        } else if run_capture("git", &["config", "--global", "--replace-all", "credential.helper", ""]).0 == 0 {
-                            act = Some((tr("Set credential helper", "Credential-Helper festlegen").into(), vec!["config".into(), "--global".into(), "--add".into(), "credential.helper".into(), h.into()], format!("{reset} && git config --global --add credential.helper {h}"), None));
-                            st.helper = h.to_string();
+                        let plan = helper_plan(&credential_settings(false), &credential_settings(true), HELPERS[i].0);
+                        // Helpers set for single servers would stop working: only when confirmed.
+                        if plan.cancelled.is_empty() {
+                            write = Some((i, plan));
+                            st.confirm = None;
                         } else {
-                            // Run the reset as the job instead, so its error shows in Activity.
-                            act = Some(turn_off);
+                            st.confirm = Some((i, plan));
                         }
                     }
                     if let Some(i) = st.helper_sel {
@@ -1073,6 +1192,35 @@ impl App {
                 });
                 if !st.helper.is_empty() {
                     ui.label(RichText::new(trs(format!("Currently: {}", st.helper), format!("Aktuell: {}", st.helper))).size(11.0).color(theme::TEXT_FAINT()));
+                }
+                let mut confirmed = None;
+                if let Some((_, plan)) = &st.confirm {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        icon(ui, Icon::Warning, 14.0, theme::ORANGE());
+                        ui.label(RichText::new(tr("This also switches off these helpers set for single servers:", "Das schaltet auch diese Helper für einzelne Server aus:")).color(theme::ORANGE()));
+                    });
+                    for (url, helper) in &plan.cancelled {
+                        ui.label(RichText::new(format!("{url}: {helper}")).monospace().size(11.5));
+                    }
+                    ui.label(RichText::new(tr("Switching off the helper set for the whole system takes an empty credential.helper in your Git settings, and Git would read it after these.", "Den Helper für das ganze System schaltet nur ein leerer credential.helper in deinen Git-Einstellungen aus, und Git würde ihn erst nach diesen lesen.")).size(11.5).color(theme::TEXT_FAINT()));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if primary(ui, tr("Change anyway", "Trotzdem ändern"), true) {
+                            confirmed = Some(true);
+                        }
+                        if ui.button(tr("Cancel", "Abbrechen")).clicked() {
+                            confirmed = Some(false);
+                        }
+                    });
+                }
+                match confirmed {
+                    Some(true) => write = st.confirm.take(),
+                    Some(false) => {
+                        st.confirm = None;
+                        (st.helper, st.helper_sel) = read_helper();
+                    }
+                    None => {}
                 }
                 ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1084,6 +1232,13 @@ impl App {
         if let Some((title, args, display, stdin)) = act {
             let id = self.spawn_tool(title, "git", args, display, stdin, ctx);
             st.job = Some(id);
+        }
+        if let Some((i, plan)) = write {
+            let title = if HELPERS[i].0.is_empty() { tr("Turn off credential helper", "Credential-Helper ausschalten") } else { tr("Set credential helper", "Credential-Helper festlegen") };
+            // Outside any repository: the global settings need none, and a tab's folder may be gone.
+            let id = self.config_task(title, plan.calls, &std::env::temp_dir(), ctx);
+            st.job = Some(id);
+            st.helper_job = Some(id);
         }
         if let Some(a) = add_account {
             if !self.accounts.iter().any(|x| x.host == a.host && x.user == a.user) {
@@ -1451,5 +1606,178 @@ mod tests {
         assert_eq!(helper_index("libsecret"), None);
         #[cfg(target_os = "macos")]
         assert_eq!(helper_index("osxkeychain"), pos("osxkeychain"));
+    }
+
+    use std::io::Write;
+    use std::process::{Output, Stdio};
+
+    /// Stands for a helper set for the whole system (Git Credential Manager, the Keychain): a real
+    /// one must not run in a test. It answers every request.
+    const SYSTEM: &str = "!f() { echo username=from-system; echo password=x; }; f";
+    /// Stands for the GitHub CLI's helper.
+    const GH: &str = "!f() { echo username=from-gh; echo password=x; }; f";
+    /// What `gh auth setup-git` writes to the global settings (with `GH` as the helper).
+    const GH_SECTIONS: &str = "[credential \"https://github.com\"]\n\thelper =\n\thelper = \"!f() { echo username=from-gh; echo password=x; }; f\"\n[credential \"https://gist.github.com\"]\n\thelper =\n\thelper = \"!f() { echo username=from-gh; echo password=x; }; f\"\n";
+
+    /// A folder with system and global Git settings of its own. The system file starts with an
+    /// empty helper, which drops one Git may have read before it (Apple's Git has the Keychain in
+    /// its own gitconfig).
+    fn settings(name: &str, system: &str, global: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("yagui-helper-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("system"), format!("[credential]\n\thelper =\n{system}")).unwrap();
+        std::fs::write(dir.join("global"), global).unwrap();
+        dir
+    }
+
+    /// Git with only the settings in `dir`, outside any repository and without prompts: the
+    /// user's own settings, stored sign-ins and sign-in programs stay out of it.
+    fn git_in(dir: &Path, args: &[String], input: &str) -> Output {
+        let mut c = crate::git::git_command(Some(dir), args);
+        c.env("GIT_CONFIG_GLOBAL", dir.join("global")).env("GIT_CONFIG_SYSTEM", dir.join("system"));
+        // (Git for Windows also reads %PROGRAMDATA%\Git\config; store keeps sign-ins in the home folder.)
+        c.env("PROGRAMDATA", dir).env("HOME", dir).env("XDG_CONFIG_HOME", dir);
+        for v in ["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_ASKPASS", "SSH_ASKPASS"] {
+            c.env_remove(v);
+        }
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    }
+
+    /// The plan for `chosen` from what Accounts reads.
+    fn plan_in(dir: &Path, chosen: &str) -> HelperPlan {
+        let read = |global: bool| {
+            let o = git_in(dir, &credential_settings_args(global), "");
+            assert!(matches!(o.status.code(), Some(0 | 1)), "{}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8(o.stdout).unwrap()
+        };
+        helper_plan(&read(false), &read(true), chosen)
+    }
+
+    /// Runs the plan's calls as the job does.
+    fn write_in(dir: &Path, plan: &HelperPlan) {
+        for call in &plan.calls {
+            let o = git_in(dir, call, "");
+            let missing = o.status.code() == Some(5) && call.iter().any(|a| a == "--unset-all");
+            assert!(o.status.success() || missing, "git {call:?}: {}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
+
+    /// Who Git signs in as at `host` (`git credential fill`); None when no helper answers.
+    fn user_at(dir: &Path, host: &str) -> Option<String> {
+        let o = git_in(dir, &["credential".into(), "fill".into()], &format!("protocol=https\nhost={host}\n\n"));
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        o.status.success().then(|| out.lines().find_map(|l| l.strip_prefix("username=")).unwrap_or("").to_string())
+    }
+
+    /// The helpers in effect as the dialog shows them.
+    fn shown_in(dir: &Path) -> Vec<String> {
+        let args: Vec<String> = ["config", "--show-scope", "--get-all", "credential.helper"].map(String::from).to_vec();
+        effective_helpers(&String::from_utf8_lossy(&git_in(dir, &args, "").stdout))
+    }
+
+    fn call(a: &[&str]) -> Vec<String> {
+        ["config", "--global"].iter().chain(a).map(|s| s.to_string()).collect()
+    }
+
+    fn gh_helpers() -> Vec<(String, String)> {
+        vec![("https://github.com".into(), GH.into()), ("https://gist.github.com".into(), GH.into())]
+    }
+
+    #[test]
+    fn without_a_system_helper_the_choice_only_replaces_the_global_one() {
+        let dir = settings("nosystem", "", &format!("[user]\n\tname = T\n{GH_SECTIONS}"));
+        assert_eq!(user_at(&dir, "github.com").as_deref(), Some("from-gh"));
+        let plan = plan_in(&dir, "store");
+        write_in(&dir, &plan);
+        // The GitHub CLI still signs in at github.com, and the dialog shows the choice.
+        assert_eq!(user_at(&dir, "github.com").as_deref(), Some("from-gh"));
+        assert_eq!(shown_in(&dir), vec!["store"]);
+        assert_eq!(plan.calls, vec![call(&["--replace-all", "credential.helper", "store"])]);
+        assert!(plan.cancelled.is_empty(), "{plan:?}");
+        // "none" removes it again and leaves the GitHub CLI alone.
+        let plan = plan_in(&dir, "");
+        assert_eq!(plan.calls, vec![call(&["--unset-all", "credential.helper"])]);
+        assert!(plan.cancelled.is_empty(), "{plan:?}");
+        write_in(&dir, &plan);
+        assert_eq!(user_at(&dir, "github.com").as_deref(), Some("from-gh"));
+        assert!(shown_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_a_system_helper_names_the_server_helpers_it_switches_off() {
+        let system = format!("[credential]\n\thelper = \"{SYSTEM}\"\n");
+        let dir = settings("system", &system, GH_SECTIONS);
+        assert_eq!(user_at(&dir, "github.com").as_deref(), Some("from-gh"));
+        assert_eq!(user_at(&dir, "example.com").as_deref(), Some("from-system"));
+        // The global file has no [credential] section: Git would add one at its end, after the
+        // GitHub CLI's, and its empty value would switch those off.
+        let plan = plan_in(&dir, "store");
+        assert_eq!(plan.calls, vec![call(&["--replace-all", "credential.helper", ""]), call(&["--add", "credential.helper", "store"])]);
+        assert_eq!(plan.cancelled, gh_helpers());
+        let none = plan_in(&dir, "");
+        assert_eq!(none.calls, vec![call(&["--replace-all", "credential.helper", ""])]);
+        assert_eq!(none.cancelled, gh_helpers());
+        // The system's own helper needs no empty value and is not added twice.
+        let same = plan_in(&dir, SYSTEM);
+        assert_eq!(same.calls, vec![call(&["--unset-all", "credential.helper"])]);
+        assert!(same.cancelled.is_empty(), "{same:?}");
+        write_in(&dir, &same);
+        assert_eq!(user_at(&dir, "github.com").as_deref(), Some("from-gh"));
+        assert_eq!(user_at(&dir, "example.com").as_deref(), Some("from-system"));
+        assert_eq!(shown_in(&dir), vec![SYSTEM]);
+        // Confirmed anyway: what the plan named is switched off, and the choice is in effect.
+        write_in(&dir, &plan);
+        assert_eq!(user_at(&dir, "github.com"), None);
+        assert_eq!(shown_in(&dir), vec!["store"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_empty_value_lands_in_the_credential_section_of_the_global_file() {
+        let system = format!("[credential]\n\thelper = \"{SYSTEM}\"\n");
+        // A [credential] section before the GitHub CLI's, with a helper or another setting.
+        for (n, section) in ["[credential]\n\thelper = cache\n", "[credential]\n\tuseHttpPath = false\n"].into_iter().enumerate() {
+            let dir = settings(&format!("section{n}"), &system, &format!("{section}{GH_SECTIONS}"));
+            let plan = plan_in(&dir, "store");
+            assert_eq!(plan.calls, vec![call(&["--replace-all", "credential.helper", ""]), call(&["--add", "credential.helper", "store"])]);
+            assert!(plan.cancelled.is_empty(), "{plan:?}");
+            write_in(&dir, &plan);
+            assert_eq!(user_at(&dir, "github.com").as_deref(), Some("from-gh"));
+            assert_eq!(shown_in(&dir), vec!["store"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // One after the GitHub CLI's: the empty value would come after those.
+        let dir = settings("section-after", &system, &format!("{GH_SECTIONS}[credential]\n\thelper = cache\n"));
+        let plan = plan_in(&dir, "store");
+        assert_eq!(plan.cancelled, gh_helpers());
+        write_in(&dir, &plan);
+        assert_eq!(user_at(&dir, "github.com"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helpers_from_an_included_file_count_where_it_is_included() {
+        let system = format!("[credential]\n\thelper = \"{SYSTEM}\"\n");
+        let dir = settings("include", &system, "");
+        std::fs::write(dir.join("gh.inc"), GH_SECTIONS).unwrap();
+        let include = format!("[include]\n\tpath = \"{}\"\n", dir.join("gh.inc").display().to_string().replace('\\', "/"));
+        // Included before the [credential] section, where the empty value lands: switched off.
+        std::fs::write(dir.join("global"), format!("{include}[credential]\n\thelper = cache\n")).unwrap();
+        let plan = plan_in(&dir, "store");
+        assert_eq!(plan.cancelled, gh_helpers());
+        // Included after it: unaffected.
+        std::fs::write(dir.join("global"), format!("[credential]\n\thelper = cache\n{include}")).unwrap();
+        let plan = plan_in(&dir, "store");
+        assert!(plan.cancelled.is_empty(), "{plan:?}");
+        write_in(&dir, &plan);
+        assert_eq!(user_at(&dir, "github.com").as_deref(), Some("from-gh"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

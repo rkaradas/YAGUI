@@ -1217,7 +1217,8 @@ pub struct App {
     show_about: bool,
     branch_dialog: Option<extra::BranchDialog>,
     repo_dialog: Option<extra::RepoSettingsDialog>,
-    custom_pending: Option<(usize, String)>,
+    /// A custom command filled in when it was started, waiting for Run in its confirmation.
+    custom_pending: Option<extra::CustomRun>,
     last_fetch: f64,
     /// Branches pinned to the top of the sidebar (path|branch).
     pinned: Vec<String>,
@@ -2439,7 +2440,7 @@ impl App {
                     }
                 }
                 Act::RepoSettings => self.open_repo_settings(),
-                Act::Custom(i, r) => self.run_custom(i, r, ctx, false),
+                Act::Custom(i, r) => self.run_custom(i, r, ctx),
                 Act::TabStep(d) => {
                     let n = self.tabs.len() as i32;
                     if n > 0 {
