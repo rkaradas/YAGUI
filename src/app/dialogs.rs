@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Align, Align2, Color32, FontId, Id, Layout, RichText, Stroke, Vec2};
 
-use super::ui::{icon, icon_button};
+use super::ui::{icon, icon_button, KeepSize};
 use super::{App, Form, RB_ACTIONS, rb_label};
 use crate::catalog::{self, Arg, Cmd, Danger, Kind, P, Value, CATS};
 use crate::git::{Job, JobState};
@@ -747,7 +747,7 @@ impl App {
             .default_size(310.0)
             .min_size(240.0)
             .frame(egui::Frame::new().fill(theme::PANEL_DARK()).inner_margin(egui::Margin { left: 8, right: 8, top: 10, bottom: 6 }))
-            .show(ui, |ui| {
+            .show_keeping_size(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("Git Commands", "Git-Befehle")).font(FontId::new(14.0, theme::semibold())).color(theme::TEXT_STRONG()));
                     ui.label(RichText::new(self.cmds.len().to_string()).size(11.5).color(theme::TEXT_FAINT()));

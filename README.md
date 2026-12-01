@@ -69,7 +69,8 @@ PATH. On Linux a C toolchain is enough (Debian/Ubuntu: `build-essential`): the g
 and window system libraries are loaded at runtime, and file dialogs go through the desktop
 portal (xdg-desktop-portal).
 
-`yagui --screenshot shot.png [--repo <folder>]` writes a picture of the window and exits.
+`yagui --screenshot shot.png [--repo <folder>]` writes a picture of the window once the repository
+has loaded (at most 10 seconds), and exits.
 
 If YAGUI stutters on a computer, start it with the environment variable
 `YAGUI_PERF_LOG=<file>`: it then writes how long each Git call, each command and each slow

@@ -12,6 +12,7 @@ MAJOR.MINOR.PATCH. The release workflow takes the notes for a version from this 
 
 ### Changed
 - macOS: keyboard shortcuts use the Command key, and menus, tooltips and the Shortcuts window show ⌘, ⇧ and ⌥. Show HEAD is ⇧⌘H (⌘H hides the app); switching tabs stays on ⌃Tab
+- History: a line in the branch's colour runs from each commit's dot to its labels and message. Where it crosses other branch lines it passes behind them with a small gap, so it is always clear which branch line a commit belongs to, also when the colours repeat after eight branches
 - Accounts: the credential helpers fit the system (macOS Keychain on macOS), and the dialog shows the helper in effect (also one set for the whole system, like Apple's Keychain helper or Git for Windows' Credential Manager). Choosing a helper now replaces those instead of being asked after them, and "none" really switches helpers off; its description says that YAGUI then cannot sign in over HTTPS, and "Save sign-in" waits for a helper
 
 ### Fixed
@@ -20,6 +21,13 @@ MAJOR.MINOR.PATCH. The release workflow takes the notes for a version from this 
 - Ctrl+Shift+T (restore closed tab), Ctrl+Shift+Tab (previous tab), Ctrl+Alt+T (console) and Ctrl+Alt+O (file explorer) did what Ctrl+T, Ctrl+Tab and Ctrl+O do
 - Ctrl+Q closed YAGUI at once, also while typing "@" with Ctrl+Alt+Q on German keyboards; quit with File > Exit (on macOS ⌘Q)
 - The Pull menu entry showed Ctrl+Shift+P, which opens Find a command
+- The commit details below the history shrank to their smallest size whenever another commit was selected, and at every start; they now keep the size you gave them
+- The branch lines in the history were broken between the rows
+- Jumping to a commit (a branch or tag in the sidebar, Show HEAD, a stash) scrolled the history to the wrong place when the commit was further down, so it could stay out of sight
+- While the Repository Manager was shown, the commands view (toolbar, View and Commands menus), Show All Commits, Show Uncommitted Changes and Show HEAD (Ctrl+2, Ctrl+1, Ctrl+H) did nothing; closing the commands goes back to the manager when no repository is open
+- Ctrl+W and File > Close Tab closed the repository tab hidden behind the Repository Manager instead of the manager
+- While the commands view was shown, Show HEAD (Ctrl+H), clicking a branch, tag or stash in the sidebar or filtering by a branch did nothing visible
+- `yagui --screenshot` waits until the repository has loaded, at most 10 seconds (on a fast computer the picture showed an empty history)
 
 ## [1.1.0] - 2026-11-24
 

@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, channel};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, Vec2};
 
 use super::tree::{self, Row};
-use super::ui::{icon, icon_button};
+use super::ui::{icon, icon_button, KeepSize};
 use super::{Act, App};
 use crate::git;
 use crate::i18n::{tr, trs};
@@ -485,7 +485,7 @@ impl App {
     // ---------------------------------------------------------------- tab list sidebar
 
     pub(super) fn tab_list(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        egui::Panel::left("tablist").resizable(true).default_size(190.0).min_size(140.0).frame(egui::Frame::new().fill(theme::SIDEBAR()).inner_margin(egui::Margin { left: 6, right: 6, top: 8, bottom: 6 })).show(ui, |ui| {
+        egui::Panel::left("tablist").resizable(true).default_size(190.0).min_size(140.0).frame(egui::Frame::new().fill(theme::SIDEBAR()).inner_margin(egui::Margin { left: 6, right: 6, top: 8, bottom: 6 })).show_keeping_size(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 let ws = self.workspaces.get(self.ws).map(|w| w.name.clone()).unwrap_or_default();
@@ -597,7 +597,7 @@ impl App {
         let recent: Vec<PathBuf> = self.recent.iter().map(PathBuf::from).filter(|p| !self.hidden_repos.contains(&p.display().to_string())).collect();
         let mut pick: Option<PathBuf> = None;
         let mut open: Option<PathBuf> = None;
-        egui::Panel::left("mgr_list").resizable(true).default_size(340.0).min_size(240.0).frame(egui::Frame::new().fill(theme::SIDEBAR()).inner_margin(egui::Margin { left: 8, right: 8, top: 12, bottom: 6 })).show(ui, |ui| {
+        egui::Panel::left("mgr_list").resizable(true).default_size(340.0).min_size(240.0).frame(egui::Frame::new().fill(theme::SIDEBAR()).inner_margin(egui::Margin { left: 8, right: 8, top: 12, bottom: 6 })).show_keeping_size(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr("Repository Manager", "Repository Manager")).font(FontId::new(19.0, theme::semibold())).color(theme::TEXT_STRONG()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

@@ -676,7 +676,24 @@ impl Repo {
                     let sha = self.commits[i].sha.clone();
                     self.start_detail(sha, true);
                 }
-                None if first && !self.commits.is_empty() => self.select_commit(0),
+                None if first && !self.commits.is_empty() => {
+                    // A stash chosen before the history was there (the stash start view): its
+                    // row, or for a hidden stash nothing, keeping its details. A stash that does
+                    // not exist is forgotten.
+                    let exists = self.stash_sel.as_ref().is_some_and(|s| self.stash_shas.iter().any(|x| x.0 == *s));
+                    let row = self.stash_sel.as_ref().filter(|_| exists).and_then(|s| self.commits.iter().position(|c| c.refs.iter().any(|r| r == s)));
+                    match (exists, row) {
+                        (true, Some(i)) => {
+                            self.select_commit(i);
+                            self.scroll_to = Some(i);
+                        }
+                        (true, None) => {}
+                        (false, _) => {
+                            self.stash_sel = None;
+                            self.select_commit(0);
+                        }
+                    }
+                }
                 None => self.detail = None,
             }
         }
@@ -1970,7 +1987,8 @@ impl eframe::App for App {
             k(cmd, egui::Key::T, Act::Manager);
             k(cmd, egui::Key::O, Act::OpenRepoDialog);
             k(cmd, egui::Key::P, Act::QuickLaunch);
-            k(cmd, egui::Key::W, Act::CloseTab(self.active));
+            // The tab on screen: the Repository Manager's while it is shown.
+            k(cmd, egui::Key::W, if self.manager_active { Act::CloseManager } else { Act::CloseTab(self.active) });
             k(ctrl, egui::Key::Tab, Act::TabStep(1));
             k(cmd, egui::Key::Num1, Act::View(View::Changes));
             k(cmd, egui::Key::Num2, Act::View(View::Commits));
@@ -1983,7 +2001,7 @@ impl eframe::App for App {
                 // On macOS egui would also take ⌃⇧Tab as Shift+Tab and move the keyboard focus.
                 ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             }
-            if !acts.is_empty() && (!self.tabs.is_empty() || acts.iter().all(|a| matches!(a, Act::Manager | Act::OpenRepoDialog | Act::QuickLaunch | Act::RestoreTab | Act::Prefs | Act::Zoom(_)))) {
+            if !acts.is_empty() && (!self.tabs.is_empty() || acts.iter().all(|a| matches!(a, Act::Manager | Act::CloseManager | Act::OpenRepoDialog | Act::QuickLaunch | Act::RestoreTab | Act::Prefs | Act::Zoom(_)))) {
                 self.apply(acts, &ctx);
             }
         }
@@ -2081,7 +2099,11 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if self.frames >= 120 && !self.shot_requested {
+        // Not before the active tab has loaded (a fast computer draws the 120 frames long before
+        // Git is done), but after 10 seconds anyway.
+        let loading = self.tabs.get(self.active).is_some_and(|t| !t.started || t.bg_load.busy() || t.bg_detail.busy() || t.bg_file.busy());
+        let secs = ctx.input(|i| i.time);
+        if (self.frames >= 120 && !loading || secs > 10.0) && !self.shot_requested {
             self.shot_requested = true;
             let done = self.shot_done.clone();
             let ctx2 = ctx.clone();
@@ -2105,7 +2127,7 @@ impl App {
                 ctx2.request_repaint();
             });
         }
-        if self.frames > 2000 {
+        if secs > 30.0 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -2127,6 +2149,8 @@ impl App {
                 Act::View(v) => {
                     self.commands_view = false;
                     if let Some(t) = self.tabs.get_mut(self.active) {
+                        // (Also from the menu or a shortcut while the Repository Manager is shown.)
+                        self.manager_active = false;
                         t.view = v;
                         if v == View::Changes {
                             t.reload_file_diff();
@@ -2218,6 +2242,13 @@ impl App {
                 Act::QuickLaunch => self.quick = Some(String::new()),
                 Act::JumpToRef(name) => {
                     if let Some(t) = self.tabs.get_mut(self.active) {
+                        // The commit is shown in the history, not behind the commands or manager
+                        // (from there the history comes up even if the commit is not in it).
+                        if self.commands_view || self.manager_active {
+                            t.view = View::Commits;
+                        }
+                        self.commands_view = false;
+                        self.manager_active = false;
                         t.jump(name);
                     }
                 }
@@ -2231,6 +2262,13 @@ impl App {
                 Act::ToggleConsole => self.show_console = !self.show_console,
                 Act::Commands(on) => {
                     self.commands_view = on;
+                    // The Repository Manager covers everything else: leave it (its tab stays
+                    // open), and come back to it when no repository is open.
+                    if on {
+                        self.manager_active = false;
+                    } else if self.tabs.is_empty() && self.manager_tab {
+                        self.manager_active = true;
+                    }
                     if on && self.lib_form.is_none() {
                         let i = catalog::find(&self.cmds, "status");
                         self.lib_form = Some(self.make_form(i, &[]));
@@ -2251,6 +2289,8 @@ impl App {
                     } else if let Some(t) = self.tabs.get_mut(self.active) {
                         match o {
                             ViewOpt::Head => {
+                                self.commands_view = false;
+                                self.manager_active = false;
                                 t.view = View::Commits;
                                 if let Some(i) = t.commits.iter().position(|c| c.refs.iter().any(|r| r == "HEAD" || r.starts_with("HEAD -> "))) {
                                     t.select_commit(i);
@@ -2291,6 +2331,8 @@ impl App {
                 Act::Uninstall => self.setup = Some(updates::SetupDialog::uninstall()),
                 Act::SelectStash(name) => {
                     if let Some(t) = self.tabs.get_mut(self.active) {
+                        self.commands_view = false;
+                        self.manager_active = false;
                         t.view = View::Commits;
                         t.stash_sel = Some(name.clone());
                         let sha = t.stash_shas.iter().find(|s| s.0 == name).map(|s| s.1.clone()).unwrap_or_else(|| git::run(&t.path, &["rev-parse", &name]).stdout.trim().to_string());
@@ -2388,6 +2430,8 @@ impl App {
                 Act::About => self.show_about = true,
                 Act::FilterBranch(b) => {
                     if let Some(t) = self.tabs.get_mut(self.active) {
+                        self.commands_view = false;
+                        self.manager_active = false;
                         t.log_opts.only = if t.log_opts.only.as_deref() == Some(b.as_str()) { None } else { Some(b) };
                         t.view = View::Commits;
                         t.reload(git::RELOAD_REFS);

@@ -34,6 +34,24 @@ pub(super) fn icon_button(ui: &mut egui::Ui, i: Icon, tip: &str) -> egui::Respon
     resp.on_hover_text(tip)
 }
 
+/// For resizable panels. egui gives a panel the size of what it shows, so a panel that has
+/// little in it for a moment (the commit details while the next commit loads) shrinks to that
+/// and forgets the size it was dragged to. Shown this way, it keeps that size.
+pub(super) trait KeepSize {
+    fn show_keeping_size<R>(self, ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R>;
+}
+
+impl KeepSize for egui::Panel {
+    fn show_keeping_size<R>(self, ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+        self.show(ui, |ui| {
+            // The room the panel has is its remembered size: take all of it.
+            let size = ui.max_rect().size();
+            ui.set_min_size(size);
+            add_contents(ui)
+        })
+    }
+}
+
 /// Tooltip with a plain description and, below it, the git command in small grey type.
 pub(super) fn tip_with_cmd(resp: egui::Response, what: &str, cmd: &str) -> egui::Response {
     let what = what.to_string();
@@ -312,7 +330,9 @@ impl App {
                         }
                     });
                     ui.separator();
-                    ui.add_enabled_ui(has, |ui| menu_item(ui, acts, &*keys(tr("Close Tab   Ctrl+W", "Tab schließen   Strg+W")), Act::CloseTab(self.active)));
+                    // The tab on screen: the Repository Manager's while it is shown.
+                    let close = if self.manager_active { Act::CloseManager } else { Act::CloseTab(self.active) };
+                    ui.add_enabled_ui(has || self.manager_active, |ui| menu_item(ui, acts, &*keys(tr("Close Tab   Ctrl+W", "Tab schließen   Strg+W")), close));
                     ui.add_enabled_ui(!self.closed_tabs.is_empty(), |ui| menu_item(ui, acts, &*keys(tr("Restore Closed Tab   Ctrl+Shift+T", "Geschlossenen Tab wiederherstellen   Strg+Umschalt+T")), Act::RestoreTab));
                     ui.separator();
                     menu_item(ui, acts, tr("Configure SSH Keys…", "SSH-Schlüssel einrichten…"), Act::Ssh);
@@ -854,7 +874,7 @@ impl App {
         let branch_customs = self.customs_for(2);
         let mut new_sort: Option<u8> = None;
         let r = &mut self.tabs[self.active];
-        egui::Panel::left("sidebar").resizable(true).default_size(260.0).min_size(200.0).frame(egui::Frame::new().fill(theme::SIDEBAR()).inner_margin(egui::Margin { left: 6, right: 6, top: 8, bottom: 6 })).show(ui, |ui| {
+        egui::Panel::left("sidebar").resizable(true).default_size(260.0).min_size(200.0).frame(egui::Frame::new().fill(theme::SIDEBAR()).inner_margin(egui::Margin { left: 6, right: 6, top: 8, bottom: 6 })).show_keeping_size(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
                 ui.label(RichText::new(&r.name).font(FontId::new(14.0, theme::semibold())).color(theme::TEXT_STRONG()));
@@ -1218,11 +1238,11 @@ impl App {
         if !hide_details {
             let frame = egui::Frame::new().fill(theme::PANEL()).inner_margin(0);
             if vertical {
-                egui::Panel::right("detail_v").resizable(true).default_size(560.0).min_size(260.0).frame(frame).show(ui, |ui| {
+                egui::Panel::right("detail_v").resizable(true).default_size(560.0).min_size(260.0).frame(frame).show_keeping_size(ui, |ui| {
                     detail_pane(ui, r, acts, &rules, &bar);
                 });
             } else {
-                egui::Panel::bottom("detail").resizable(true).default_size(340.0).min_size(140.0).frame(frame).show(ui, |ui| {
+                egui::Panel::bottom("detail").resizable(true).default_size(340.0).min_size(140.0).frame(frame).show_keeping_size(ui, |ui| {
                     detail_pane(ui, r, acts, &rules, &bar);
                 });
             }
@@ -1339,10 +1359,14 @@ impl App {
             r.commits.iter().enumerate().filter(|(_, c)| contains_ci(&c.subject, &q) || contains_ci(&c.author, &q) || c.sha.starts_with(&q)).map(|(i, _)| i).collect()
         };
         let row_h = 24.0;
+        // The list puts the item spacing between the rows.
+        let gap = ui.spacing().item_spacing.y;
         let mut scroll = egui::ScrollArea::vertical().id_salt("commits").auto_shrink([false; 2]);
         if let Some(i) = r.scroll_to.take() {
             if let Some(pos) = visible.iter().position(|v| *v == i) {
-                scroll = scroll.vertical_scroll_offset((pos as f32 * row_h - 120.0).max(0.0));
+                // Not past the end of the list (it would spring back).
+                let max = (visible.len() as f32 * (row_h + gap) - gap - ui.available_height()).max(0.0);
+                scroll = scroll.vertical_scroll_offset((pos as f32 * (row_h + gap) - 120.0).clamp(0.0, max));
             }
         }
         let graph_on = q.is_empty() || (r.search_mode > 0 && r.search_hits.is_none());
@@ -1364,31 +1388,50 @@ impl App {
                 } else if resp.hovered() {
                     p.rect_filled(rect, 0, theme::ROW_HOVER());
                 }
-                if graph_on {
-                    if let Some(row) = r.rows.get(i) {
-                        let x = |l: usize| rect.left() + 12.0 + l as f32 * lane_w;
-                        let (top, mid, bot) = (rect.top(), rect.center().y, rect.bottom());
-                        for &l in &row.through {
-                            p.line_segment([egui::pos2(x(l), top), egui::pos2(x(l), bot)], Stroke::new(2.0, theme::lane_color(l)));
-                        }
-                        for &l in &row.incoming {
-                            p.line_segment([egui::pos2(x(l), top), egui::pos2(x(row.lane), mid)], Stroke::new(2.0, theme::lane_color(l)));
-                        }
-                        for &l in &row.outgoing {
-                            p.line_segment([egui::pos2(x(row.lane), mid), egui::pos2(x(l), bot)], Stroke::new(2.0, theme::lane_color(l)));
-                        }
-                        let col = theme::lane_color(row.lane);
-                        p.circle_filled(egui::pos2(x(row.lane), mid), 4.5, col);
-                        if c.parents.len() <= 1 {
-                            p.circle_filled(egui::pos2(x(row.lane), mid), 2.0, if sel { theme::ROW_SEL() } else { theme::PANEL() });
-                        }
-                    }
-                }
                 let date_w = 118.0;
                 let sha_w = 68.0;
                 let author_w = 170.0;
                 let right = rect.right() - 10.0;
                 let subj_right = right - date_w - sha_w - author_w - 14.0;
+                let ax = right - date_w - sha_w - author_w;
+                if graph_on {
+                    if let Some(row) = r.rows.get(i) {
+                        // The lines reach into the spacing above and below, so the lanes don't
+                        // break between the rows.
+                        let g = ui.painter_at(rect.expand2(Vec2::new(0.0, gap / 2.0)));
+                        let x = |l: usize| rect.left() + 12.0 + l as f32 * lane_w;
+                        let (top, mid, bot) = (rect.top() - gap / 2.0, rect.center().y, rect.bottom() + gap / 2.0);
+                        let bg = if sel { theme::ROW_SEL() } else if resp.hovered() { theme::ROW_HOVER() } else { theme::PANEL() };
+                        // From the dot to the commit's labels and message, in its lane's colour (in
+                        // a narrow list only up to the author). It runs below the lanes it crosses,
+                        // with a gap on both sides of each, so it never looks joined to another
+                        // lane (the colours repeat after eight). A dot right of the graph's width
+                        // (more lanes than it has room for) gets none.
+                        let end = (rect.left() + graph_w + 2.0).min(ax - 4.0);
+                        let ray = x(row.lane) + 4.5 < end;
+                        if ray {
+                            g.line_segment([egui::pos2(x(row.lane), mid), egui::pos2(end, mid)], Stroke::new(2.0, theme::lane_color(row.lane)));
+                        }
+                        for &l in &row.through {
+                            // (Also a lane just past the end: the line then stops short of it.)
+                            if ray && l > row.lane && x(l) - 4.0 < end {
+                                g.rect_filled(egui::Rect::from_center_size(egui::pos2(x(l), mid), Vec2::new(8.0, 4.0)), 0, bg);
+                            }
+                            g.line_segment([egui::pos2(x(l), top), egui::pos2(x(l), bot)], Stroke::new(2.0, theme::lane_color(l)));
+                        }
+                        for &l in &row.incoming {
+                            g.line_segment([egui::pos2(x(l), top), egui::pos2(x(row.lane), mid)], Stroke::new(2.0, theme::lane_color(l)));
+                        }
+                        for &l in &row.outgoing {
+                            g.line_segment([egui::pos2(x(row.lane), mid), egui::pos2(x(l), bot)], Stroke::new(2.0, theme::lane_color(l)));
+                        }
+                        let col = theme::lane_color(row.lane);
+                        g.circle_filled(egui::pos2(x(row.lane), mid), 4.5, col);
+                        if c.parents.len() <= 1 {
+                            g.circle_filled(egui::pos2(x(row.lane), mid), 2.0, bg);
+                        }
+                    }
+                }
                 let mut x = rect.left() + graph_w + 4.0;
                 for rf in &c.refs {
                     if hide_tags && rf.starts_with("tag: ") {
@@ -1433,7 +1476,6 @@ impl App {
                 }
                 let subj_rect = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(subj_right, rect.bottom()));
                 ui.painter_at(subj_rect).text(egui::pos2(x + 2.0, rect.center().y), Align2::LEFT_CENTER, &c.subject, FontId::proportional(13.0), theme::TEXT());
-                let ax = right - date_w - sha_w - author_w;
                 let av = egui::Rect::from_center_size(egui::pos2(ax + 8.0, rect.center().y), Vec2::splat(16.0));
                 p.rect_filled(av, 3, theme::avatar_color(&c.author));
                 p.text(av.center(), Align2::CENTER_CENTER, initials(&c.author), FontId::new(8.5, theme::semibold()), Color32::WHITE);
@@ -1471,7 +1513,7 @@ impl App {
             let has_head = !r.commits.is_empty();
             let root = r.path.clone();
 
-            egui::Panel::left("changes_files").resizable(true).default_size(380.0).min_size(280.0).frame(egui::Frame::new().fill(theme::PANEL()).inner_margin(0)).show(ui, |ui| {
+            egui::Panel::left("changes_files").resizable(true).default_size(380.0).min_size(280.0).frame(egui::Frame::new().fill(theme::PANEL()).inner_margin(0)).show_keeping_size(ui, |ui| {
                 // Commit composer at the bottom
                 egui::Panel::bottom("commit_box").resizable(false).frame(egui::Frame::new().fill(theme::PANEL_DARK()).inner_margin(egui::Margin::same(10))).show(ui, |ui| {
                     let subj = ui.add(egui::TextEdit::singleline(&mut r.commit_msg).hint_text(tr("Commit subject", "Commit-Titel")).desired_width(f32::INFINITY));
@@ -2374,7 +2416,7 @@ fn detail_pane(ui: &mut egui::Ui, r: &mut Repo, acts: &mut Vec<Act>, rules: &[su
             });
         }
         DetailTab::Changes => {
-            egui::Panel::left("detail_files").resizable(true).default_size(260.0).frame(egui::Frame::new().fill(theme::PANEL()).inner_margin(egui::Margin::symmetric(4, 6))).show(ui, |ui| {
+            egui::Panel::left("detail_files").resizable(true).default_size(260.0).frame(egui::Frame::new().fill(theme::PANEL()).inner_margin(egui::Margin::symmetric(4, 6))).show_keeping_size(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("dfiles").auto_shrink([false; 2]).show(ui, |ui| {
                     let paths: Vec<&str> = d.files.iter().map(|f| f.1.as_str()).collect();
                     let ctx = ui.ctx().clone();
@@ -2421,7 +2463,7 @@ fn detail_pane(ui: &mut egui::Ui, r: &mut Repo, acts: &mut Vec<Act>, rules: &[su
             });
         }
         DetailTab::Tree => {
-            egui::Panel::left("tree_files").resizable(true).default_size(300.0).frame(egui::Frame::new().fill(theme::PANEL()).inner_margin(egui::Margin::symmetric(4, 6))).show(ui, |ui| {
+            egui::Panel::left("tree_files").resizable(true).default_size(300.0).frame(egui::Frame::new().fill(theme::PANEL()).inner_margin(egui::Margin::symmetric(4, 6))).show_keeping_size(ui, |ui| {
                 // The whole tree of the commit: folders start closed, so big projects stay fast.
                 let paths: Vec<&str> = r.tree.iter().map(|s| s.as_str()).collect();
                 let ctx = ui.ctx().clone();
@@ -2497,4 +2539,43 @@ fn dropdown_arrow(ui: &mut egui::Ui, enabled: bool, tip: &str) -> egui::Response
 
 fn short_label(s: &str) -> String {
     if s.chars().count() > 10 { format!("{}…", s.chars().take(9).collect::<String>()) } else { s.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Outer height of a resizable bottom panel in three frames. In the middle one it shows only
+    /// a short hint, as the commit details do while the next commit loads.
+    fn panel_heights(keep: bool) -> Vec<f32> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut heights = vec![];
+        for little in [false, true, false] {
+            let mut height = 0.0;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let panel = egui::Panel::bottom("details").resizable(true).default_size(340.0).min_size(140.0);
+                let contents = |ui: &mut egui::Ui| {
+                    if little {
+                        ui.label("Loading…");
+                    } else {
+                        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| ui.label("Details"));
+                    }
+                };
+                let r = if keep { panel.show_keeping_size(ui, contents) } else { panel.show(ui, contents) };
+                height = r.response.rect.height();
+            });
+            heights.push(height);
+        }
+        heights
+    }
+
+    #[test]
+    fn a_resizable_panel_keeps_its_size_while_it_shows_little() {
+        // egui alone: the panel shrinks to the hint and stays small afterwards.
+        let plain = panel_heights(false);
+        assert!(plain[0] > 330.0 && plain[1] < 200.0 && plain[2] < 200.0, "{plain:?}");
+        let kept = panel_heights(true);
+        assert!(kept.iter().all(|h| (h - 340.0).abs() < 1.0), "{kept:?}");
+    }
 }
