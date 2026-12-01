@@ -34,10 +34,10 @@ MAJOR.MINOR.PATCH. The release workflow takes the notes for a version from this 
 - Ctrl+W and File > Close Tab closed the repository tab hidden behind the Repository Manager instead of the manager
 - While the commands view was shown, Show HEAD (Ctrl+H), clicking a branch, tag or stash in the sidebar or filtering by a branch did nothing visible
 - `yagui --screenshot` waits until the repository has loaded, at most 10 seconds (on a fast computer the picture showed an empty history)
-- Custom commands on Windows: quotes in a command now reach the program as written (they arrived as \", so a quoted path with spaces did not work)
+- Custom commands on Windows: quotes in a command now reach the program as written (they arrived as `\"`, so a quoted path with spaces did not work)
 
 ### Security
-- Custom commands: a value filled in for ${ref}, ${branch} or ${file}, such as a branch name from a remote, could run commands of its own in a command that runs in the system shell (one that doesn't start with git). Such a command now runs only when each value it uses consists of letters, digits, spaces and . _ - / + @ = : , ~ (on Windows also \) and no word in it starts like an option; otherwise it does not run and Activity says why. A command that starts with git gets each value as one argument and does not run when Git would read a value as an option or a forced update. The confirmation shows the command with its values filled in, and exactly that runs
+- Custom commands: a value filled in for ${ref}, ${branch} or ${file}, such as a branch name from a remote, could run commands of its own in a command that runs in the system shell (one that doesn't start with git). Such a command now runs only when each value it uses consists of letters, digits, spaces and . _ - / + @ = : , ~ (on Windows also `\`) and no word in it starts like an option; otherwise it does not run and Activity says why. A command that starts with git gets each value as one argument and does not run when Git would read a value as an option or a forced update. The confirmation shows the command with its values filled in, and exactly that runs
 
 ## [1.1.0] - 2026-11-24
 
